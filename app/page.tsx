@@ -40,7 +40,7 @@ export default function HomePage() {
         !data ||
         !data.is_active
       ) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
         router.replace("/login");
         return;
       }

@@ -11,16 +11,16 @@ import { supabase } from "@/src/lib/supabase";
 export default function LoginPage() {
   const router = useRouter();
 
-  const [userId, setUserId] = useState("");
-  const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
-  async function handleLogin(event: FormEvent) {
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    const cleanUserId = normaliseUserId(userId);
+    const form = new FormData(event.currentTarget);
+    const cleanUserId = normaliseUserId(String(form.get("userId") ?? ""));
+    const password = String(form.get("password") ?? "");
 
     if (!cleanUserId) {
       setErrorMessage("Enter your User ID.");
@@ -68,19 +68,19 @@ export default function LoginPage() {
           .maybeSingle();
 
       if (staffError) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
         throw new Error(staffError.message);
       }
 
       if (!staff) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
         throw new Error(
           "This login is not linked to a Netpos staff user."
         );
       }
 
       if (!staff.is_active) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
         throw new Error(
           "This user account has been disabled."
         );
@@ -162,10 +162,7 @@ export default function LoginPage() {
           </label>
 
           <input
-            value={userId}
-            onChange={(event) =>
-              setUserId(event.target.value)
-            }
+            name="userId"
             autoComplete="username"
             placeholder="e.g. JAKE"
             style={input}
@@ -183,10 +180,7 @@ export default function LoginPage() {
                   ? "text"
                   : "password"
               }
-              value={password}
-              onChange={(event) =>
-                setPassword(event.target.value)
-              }
+              name="password"
               autoComplete="current-password"
               placeholder="Enter password"
               style={passwordInput}

@@ -140,9 +140,14 @@ export default function NetposAccessGuard({
   );
 
   useEffect(() => {
+    if (isPublic) return;
+
     let mounted = true;
+    let latestCheck = 0;
+    let checkTimer: ReturnType<typeof setTimeout> | undefined;
 
     async function checkAccess() {
+      const check = ++latestCheck;
       setChecking(true);
       setAccessError("");
 
@@ -150,16 +155,14 @@ export default function NetposAccessGuard({
         data: { session },
       } = await supabase.auth.getSession();
 
-      if (!mounted) return;
+      if (!mounted || check !== latestCheck) return;
 
       if (!session?.user) {
         setStaff(null);
         sessionStorage.removeItem("netpos_staff");
         sessionStorage.removeItem("netpos_property_id");
 
-        if (!isPublic) {
-          router.replace("/login");
-        }
+        router.replace("/login");
 
         setChecking(false);
         return;
@@ -178,7 +181,7 @@ export default function NetposAccessGuard({
         .eq("auth_user_id", session.user.id)
         .maybeSingle();
 
-      if (!mounted) return;
+      if (!mounted || check !== latestCheck) return;
 
       if (error) {
         setAccessError(error.message);
@@ -187,7 +190,7 @@ export default function NetposAccessGuard({
       }
 
       if (!data || !data.is_active) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
         sessionStorage.removeItem("netpos_staff");
         sessionStorage.removeItem("netpos_property_id");
         setStaff(null);
@@ -213,12 +216,6 @@ export default function NetposAccessGuard({
         sessionStorage.removeItem("netpos_property_id");
       }
 
-      if (pathname === "/login") {
-        router.replace(homeForRole(current.role));
-        setChecking(false);
-        return;
-      }
-
       if (!routeAllowed(current.role, pathname)) {
         router.replace(homeForRole(current.role));
         setChecking(false);
@@ -232,23 +229,27 @@ export default function NetposAccessGuard({
 
     const { data: listener } =
       supabase.auth.onAuthStateChange(() => {
-        checkAccess();
+        clearTimeout(checkTimer);
+        checkTimer = setTimeout(checkAccess, 0);
       });
 
     return () => {
       mounted = false;
+      clearTimeout(checkTimer);
       listener.subscription.unsubscribe();
     };
   }, [pathname, router, isPublic]);
 
   async function logout() {
-    await supabase.auth.signOut();
+    await supabase.auth.signOut({ scope: "local" });
     sessionStorage.removeItem("netpos_staff");
     sessionStorage.removeItem("netpos_property_id");
     router.replace("/login");
   }
 
-  if (checking && !isPublic) {
+  if (isPublic) return <>{children}</>;
+
+  if (checking) {
     return (
       <div style={loadingPage}>
         <div style={loadingCard}>
