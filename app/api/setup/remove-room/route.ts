@@ -10,35 +10,6 @@ export async function POST(request: Request) {
     return Response.json({ error: "Sign in to remove rooms or room types." }, { status: 401 });
   }
 
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY;
-  if (!url || !key) {
-    return Response.json({ error: "Property administration is unavailable." }, { status: 503 });
-  }
-
-  const admin = createClient(url, key, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
-  const { data: auth, error: authError } = await admin.auth.getUser(accessToken);
-  if (authError || !auth.user) {
-    return Response.json({ error: "Your sign-in session has expired." }, { status: 401 });
-  }
-
-  const { data: owner, error: ownerError } = await admin
-    .from("staff_users")
-    .select("id")
-    .eq("auth_user_id", auth.user.id)
-    .eq("role", "owner")
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (ownerError) {
-    return Response.json({ error: "Could not verify property permissions." }, { status: 500 });
-  }
-  if (!owner) {
-    return Response.json({ error: "Only an owner can remove rooms or room types." }, { status: 403 });
-  }
-
   const body = await request.json().catch(() => null);
   const { id, propertyId, kind } = body ?? {};
   if (!isUuid(id) || !isUuid(propertyId) || (kind !== "room" && kind !== "roomType")) {
@@ -46,29 +17,44 @@ export async function POST(request: Request) {
   }
 
   const label = kind === "room" ? "room" : "room type";
-  // Foreign keys prevent deletion while any records still use the room or type.
-  const { data, error } = await admin
-    .from(kind === "room" ? "rooms" : "room_types")
-    .delete()
-    .eq("property_id", propertyId)
-    .eq("id", id)
-    .select("id")
-    .maybeSingle();
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+  if (!url || !key) {
+    return Response.json({ error: "Property administration is unavailable." }, { status: 503 });
+  }
 
+  const db = createClient(url, key, {
+    auth: { autoRefreshToken: false, persistSession: false },
+    global: { headers: { Authorization: `Bearer ${accessToken}` } },
+  });
+  const { data: removedId, error } = await db.rpc("netpos_remove_setup_room", {
+    requested_property_id: propertyId,
+    requested_id: id,
+    requested_kind: kind,
+  });
+
+  if (error?.code === "42501") {
+    return Response.json({ error: "Only an owner can remove rooms or room types." }, { status: 403 });
+  }
+  if (error?.code === "PGRST301" || error?.code === "PGRST303") {
+    return Response.json({ error: "Your sign-in session is invalid or has expired." }, { status: 401 });
+  }
   if (error?.code === "23503") {
     return Response.json(
-      { error: `This ${label} is linked to other records and cannot be removed.` },
+      { error: error.message.startsWith("Remove or reassign")
+        ? error.message
+        : `This ${label} is linked to booking, quotation, or housekeeping records.` },
       { status: 409 }
     );
   }
   if (error) {
     return Response.json({ error: `Could not remove the ${label}.` }, { status: 500 });
   }
-  if (!data) {
+  if (!removedId) {
     return Response.json({ error: `This ${label} is no longer in the selected property.` }, { status: 404 });
   }
 
-  return Response.json({ id: data.id });
+  return Response.json({ id: removedId });
 }
 
 function isUuid(value: unknown): value is string {

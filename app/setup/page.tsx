@@ -382,8 +382,9 @@ export default function SetupPage() {
 
   async function removeRoom(kind: "room" | "roomType", item: Room | RoomType) {
     const name = "room_number" in item ? `Room ${item.room_number}` : item.name;
-    if (saving || item.property_id !== propertyId ||
-        !window.confirm(`Permanently remove ${name} from ${selectedProperty?.name}?`)) return;
+    const confirmation = `Permanently remove ${name} from ${selectedProperty?.name}?`
+      + (kind === "roomType" ? " This also deletes its configured rates." : "");
+    if (saving || item.property_id !== propertyId || !window.confirm(confirmation)) return;
 
     setSaving(true);
     setMessage("");
@@ -411,6 +412,7 @@ export default function SetupPage() {
       } else {
         const remaining = roomTypes.filter((type) => type.id !== item.id);
         setRoomTypes(remaining);
+        setRoomRates((rows) => rows.filter((rate) => rate.room_type_id !== item.id));
         if (newRoomTypeId === item.id) setNewRoomTypeId(remaining[0]?.id ?? "");
         if (rateRoomTypeId === item.id) setRateRoomTypeId(remaining[0]?.id ?? "");
       }
