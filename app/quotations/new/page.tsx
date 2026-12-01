@@ -127,6 +127,7 @@ export default function NewQuotationPage() {
           vat_rate,
           quotation_terms
         `)
+        .eq("is_active", true)
         .order("name");
 
       if (propertyError) {

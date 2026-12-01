@@ -234,6 +234,7 @@ export default function NewReservationPage() {
     const { data, error } = await supabase
       .from("properties")
       .select("id,name,vat_rate")
+      .eq("is_active", true)
       .order("name");
 
     if (error) {

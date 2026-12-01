@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { scopeProperties } from "@/src/lib/propertyAccess";
+import { canViewAllProperties, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -111,13 +111,14 @@ export default function SetupPage() {
     if (property) populatePropertyForm(property);
   }, [propertyId]);
 
-  async function initialise() {
+  async function initialise(preferredId?: string) {
     setLoading(true);
     setErrorMessage("");
 
     const { data, error } = await supabase
       .from("properties")
       .select("id,name,code,town,phone,email,vat_number,vat_rate")
+      .eq("is_active", true)
       .order("name");
 
     if (error) {
@@ -129,10 +130,14 @@ export default function SetupPage() {
     const rows = scopeProperties((data as Property[]) ?? []);
     setProperties(rows);
 
-    if (rows[0]) {
-      setPropertyId(rows[0].id);
-      populatePropertyForm(rows[0]);
-      await loadPropertyWorkspace(rows[0].id);
+    const property = rows.find((row) => row.id === preferredId) ?? rows[0];
+    if (property) {
+      setPropertyId(property.id);
+      populatePropertyForm(property);
+      if (property.id === propertyId) await loadPropertyWorkspace(property.id);
+    } else {
+      setPropertyId("");
+      clearPropertyForm();
     }
 
     setLoading(false);
@@ -304,8 +309,7 @@ export default function SetupPage() {
 
       setIsCreatingProperty(false);
       setMessage("Property / guest house created successfully.");
-      await initialise();
-      setPropertyId(data.id as string);
+      await initialise(data.id as string);
       return;
     }
 
@@ -333,8 +337,47 @@ export default function SetupPage() {
     }
 
     setMessage("Property details saved.");
-    await initialise();
-    setPropertyId(propertyId);
+    await initialise(propertyId);
+  }
+
+  async function removeProperty(property: Property) {
+    if (saving || !window.confirm(
+      `Remove ${property.name} from Setup? Its booking and financial records will be kept.`
+    )) return;
+
+    setSaving(true);
+    setMessage("");
+    setErrorMessage("");
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new Error("Sign in to remove a property.");
+
+      const response = await fetch("/api/properties/archive", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id: property.id }),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(result?.error ?? "Could not remove the property.");
+      }
+
+      const remaining = properties.filter((row) => row.id !== property.id);
+      setProperties(remaining);
+      if (property.id === propertyId) {
+        setPropertyId(remaining[0]?.id ?? "");
+        if (remaining.length === 0) clearPropertyForm();
+      }
+      setMessage(`${property.name} was archived.`);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not remove the property.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function addRoomType(event: FormEvent) {
@@ -485,7 +528,7 @@ export default function SetupPage() {
               setPropertyId(event.target.value);
             }}
             style={propertySelect}
-            disabled={isCreatingProperty || properties.length === 0}
+            disabled={saving || isCreatingProperty || properties.length === 0}
           >
             {properties.length === 0 && <option value="">No properties configured</option>}
             {isCreatingProperty && <option value="">New property / guest house</option>}
@@ -554,6 +597,41 @@ export default function SetupPage() {
       {errorMessage && <div style={errorBox}>{errorMessage}</div>}
 
       {tab === "property" && (
+        <section style={card} aria-label="Properties">
+          <h2 style={sectionHeading}>Properties</h2>
+          {properties.length === 0 ? <p>No active properties configured.</p> : (
+            <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
+              {properties.map((property) => (
+                <li key={property.id} style={propertyListRow}>
+                  <button
+                    type="button"
+                    style={property.id === propertyId ? primaryButton : secondaryButton}
+                    aria-pressed={property.id === propertyId}
+                    disabled={saving || isCreatingProperty}
+                    onClick={() => setPropertyId(property.id)}
+                  >
+                    {property.name}
+                  </button>
+                  <span>{[property.code, property.town].filter(Boolean).join(" · ")}</span>
+                  {canViewAllProperties() && (
+                    <button
+                      type="button"
+                      style={removePropertyButton}
+                      aria-label={`Remove property ${property.name}`}
+                      disabled={saving || isCreatingProperty}
+                      onClick={() => removeProperty(property)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {tab === "property" && (selectedProperty || isCreatingProperty) && (
         <section style={card}>
           <SectionTitle
             title={isCreatingProperty ? "Add Property / Guest House" : "Property Details"}
@@ -1260,4 +1338,19 @@ const finishButton: CSSProperties = {
   fontSize: 8,
   fontWeight: 900,
   cursor: "pointer",
+};
+
+const propertyListRow: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: 12,
+  padding: "8px 0",
+  borderBottom: "1px solid #e5e7eb",
+};
+
+const removePropertyButton: CSSProperties = {
+  ...secondaryButton,
+  marginLeft: "auto",
+  color: "#a82020",
 };
