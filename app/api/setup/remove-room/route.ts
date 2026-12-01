@@ -7,16 +7,18 @@ export async function POST(request: Request) {
     : "";
 
   if (!accessToken) {
-    return Response.json({ error: "Sign in to remove rooms or room types." }, { status: 401 });
+    return Response.json({ error: "Sign in to remove rooms, room types, or rates." }, { status: 401 });
   }
 
-  const body = await request.json().catch(() => null);
+  const body: { id?: unknown; propertyId?: unknown; kind?: unknown } | null =
+    await request.json().catch(() => null);
   const { id, propertyId, kind } = body ?? {};
-  if (!isUuid(id) || !isUuid(propertyId) || (kind !== "room" && kind !== "roomType")) {
-    return Response.json({ error: "Select a valid room or room type." }, { status: 400 });
+  const labels = { room: "room", roomType: "room type", rate: "rate" };
+  if (!isUuid(id) || !isUuid(propertyId) || (kind !== "room" && kind !== "roomType" && kind !== "rate")) {
+    return Response.json({ error: "Select a valid room, room type, or rate." }, { status: 400 });
   }
 
-  const label = kind === "room" ? "room" : "room type";
+  const label = labels[kind];
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) {
@@ -34,7 +36,7 @@ export async function POST(request: Request) {
   });
 
   if (error?.code === "42501") {
-    return Response.json({ error: "Only an owner can remove rooms or room types." }, { status: 403 });
+    return Response.json({ error: "Only an owner can remove rooms, room types, or rates." }, { status: 403 });
   }
   if (error?.code === "PGRST301" || error?.code === "PGRST303") {
     return Response.json({ error: "Your sign-in session is invalid or has expired." }, { status: 401 });

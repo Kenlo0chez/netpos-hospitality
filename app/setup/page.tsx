@@ -380,8 +380,7 @@ export default function SetupPage() {
     }
   }
 
-  async function removeRoom(kind: "room" | "roomType", item: Room | RoomType) {
-    const name = "room_number" in item ? `Room ${item.room_number}` : item.name;
+  async function removeSetupItem(kind: "room" | "roomType" | "rate", item: Room | RoomType | RoomRate, name: string) {
     const confirmation = `Permanently remove ${name} from ${selectedProperty?.name}?`
       + (kind === "roomType" ? " This also deletes its configured rates." : "");
     if (saving || item.property_id !== propertyId || !window.confirm(confirmation)) return;
@@ -392,7 +391,7 @@ export default function SetupPage() {
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session) throw new Error("Sign in to remove rooms or room types.");
+      if (!session) throw new Error("Sign in to remove rooms, room types, or rates.");
 
       const response = await fetch("/api/setup/remove-room", {
         method: "POST",
@@ -409,6 +408,8 @@ export default function SetupPage() {
 
       if (kind === "room") {
         setRooms((rows) => rows.filter((row) => row.id !== item.id));
+      } else if (kind === "rate") {
+        setRoomRates((rows) => rows.filter((rate) => rate.id !== item.id));
       } else {
         const remaining = roomTypes.filter((type) => type.id !== item.id);
         setRoomTypes(remaining);
@@ -788,7 +789,7 @@ export default function SetupPage() {
                       style={removePropertyButton}
                       aria-label={`Remove room type ${type.name}`}
                       disabled={saving || type.property_id !== propertyId}
-                      onClick={() => removeRoom("roomType", type)}
+                      onClick={() => removeSetupItem("roomType", type, type.name)}
                     >
                       Remove
                     </button>
@@ -857,7 +858,7 @@ export default function SetupPage() {
                       style={removePropertyButton}
                       aria-label={`Remove room ${room.room_number}`}
                       disabled={saving || room.property_id !== propertyId}
-                      onClick={() => removeRoom("room", room)}
+                      onClick={() => removeSetupItem("room", room, `Room ${room.room_number}`)}
                     >
                       Remove
                     </button>
@@ -921,27 +922,39 @@ export default function SetupPage() {
             {roomRates.length === 0 ? (
               <div style={emptyState}>No rates configured.</div>
             ) : (
-              roomRates.map((rate) => (
-                <div key={rate.id} style={rateRow}>
-                  <strong>
-                    {roomTypes.find((item) => item.id === rate.room_type_id)?.name ??
-                      "Room Type"}
-                  </strong>
-                  <span>
-                    Single N$
-                    {Number(
-                      rate.single_occupancy_rate ?? rate.nightly_rate
-                    ).toFixed(2)}
-                  </span>
-                  <span>
-                    Double N$
-                    {Number(
-                      rate.double_occupancy_rate ?? rate.nightly_rate
-                    ).toFixed(2)}
-                  </span>
-                  <span>{rate.is_active ? "Active" : "Inactive"}</span>
-                </div>
-              ))
+              roomRates.map((rate) => {
+                const typeName = roomTypes.find((type) => type.id === rate.room_type_id)?.name;
+                const rateName = typeName ? `${typeName} rate` : "rate";
+                return (
+                  <div key={rate.id} style={rateRow}>
+                    <strong>{typeName ?? "Room Type"}</strong>
+                    <span>
+                      Single N$
+                      {Number(
+                        rate.single_occupancy_rate ?? rate.nightly_rate
+                      ).toFixed(2)}
+                    </span>
+                    <span>
+                      Double N$
+                      {Number(
+                        rate.double_occupancy_rate ?? rate.nightly_rate
+                      ).toFixed(2)}
+                    </span>
+                    <span>{rate.is_active ? "Active" : "Inactive"}</span>
+                    {canViewAllProperties() && (
+                      <button
+                        type="button"
+                        style={removePropertyButton}
+                        aria-label={`Remove ${rateName}`}
+                        disabled={saving || rate.property_id !== propertyId}
+                        onClick={() => removeSetupItem("rate", rate, rateName)}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
 
@@ -1341,7 +1354,8 @@ const listRow: CSSProperties = {
 
 const rateRow: CSSProperties = {
   display: "grid",
-  gridTemplateColumns: "1.2fr 1fr 1fr .6fr",
+  gridTemplateColumns: "1.2fr 1fr 1fr .6fr auto",
+  alignItems: "center",
   gap: 8,
   padding: "8px 2px",
   borderBottom: "1px solid #EDF1F5",
