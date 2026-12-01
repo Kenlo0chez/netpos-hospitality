@@ -45,7 +45,16 @@ export default function LoginPage() {
         });
 
       if (error) {
-        throw new Error("Invalid User ID or password.");
+        if (error.code === "invalid_credentials") {
+          throw new Error("The User ID or password is incorrect.");
+        }
+        if (error.status === 429) {
+          throw new Error("Too many sign-in attempts. Wait a moment and try again.");
+        }
+        if (error.name === "AuthRetryableFetchError" || error.status === 0 || (error.status ?? 0) >= 500) {
+          throw new Error("NetPOS could not reach the sign-in service. Check your connection and try again.");
+        }
+        throw new Error("NetPOS could not sign you in. Ask your administrator to check your staff account.");
       }
 
       if (!data.user) {
@@ -148,12 +157,13 @@ export default function LoginPage() {
         </div>
 
         {errorMessage && (
-          <div style={errorBox}>
+          <div role="alert" style={errorBox}>
             {errorMessage}
           </div>
         )}
 
         <form
+          method="post"
           onSubmit={handleLogin}
           style={form}
         >
@@ -217,11 +227,6 @@ export default function LoginPage() {
               : "Sign In"}
           </button>
         </form>
-
-        <div style={securityBox}>
-          Passwords are securely managed by Supabase Authentication.
-          Netpos Hospitality does not store readable passwords.
-        </div>
 
         <div style={footer}>
           NETPOS HOSPITALITY
@@ -401,17 +406,6 @@ const errorBox: CSSProperties = {
   background: "#EEF6FF",
   color: "#0D4F91",
   fontSize: 9,
-};
-
-const securityBox: CSSProperties = {
-  marginTop: 16,
-  padding: "9px 10px",
-  border: "1px solid #C6D9EB",
-  borderRadius: 8,
-  background: "#F2F7FC",
-  color: "#607187",
-  fontSize: 8,
-  lineHeight: 1.45,
 };
 
 const footer: CSSProperties = {
