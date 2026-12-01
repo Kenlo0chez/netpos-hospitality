@@ -380,6 +380,48 @@ export default function SetupPage() {
     }
   }
 
+  async function removeRoom(kind: "room" | "roomType", item: Room | RoomType) {
+    const name = "room_number" in item ? `Room ${item.room_number}` : item.name;
+    if (saving || item.property_id !== propertyId ||
+        !window.confirm(`Permanently remove ${name} from ${selectedProperty?.name}?`)) return;
+
+    setSaving(true);
+    setMessage("");
+    setErrorMessage("");
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new Error("Sign in to remove rooms or room types.");
+
+      const response = await fetch("/api/setup/remove-room", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id: item.id, propertyId, kind }),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(result?.error ?? "Could not remove the selected item.");
+      }
+
+      if (kind === "room") {
+        setRooms((rows) => rows.filter((row) => row.id !== item.id));
+      } else {
+        const remaining = roomTypes.filter((type) => type.id !== item.id);
+        setRoomTypes(remaining);
+        if (newRoomTypeId === item.id) setNewRoomTypeId(remaining[0]?.id ?? "");
+        if (rateRoomTypeId === item.id) setRateRoomTypeId(remaining[0]?.id ?? "");
+      }
+      setMessage(`${name} was removed.`);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not remove the selected item.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function addRoomType(event: FormEvent) {
     event.preventDefault();
 
@@ -738,6 +780,17 @@ export default function SetupPage() {
                 <div key={type.id} style={listRow}>
                   <strong>{type.name}</strong>
                   <span>N${Number(type.base_rate ?? 0).toFixed(2)}</span>
+                  {canViewAllProperties() && (
+                    <button
+                      type="button"
+                      style={removePropertyButton}
+                      aria-label={`Remove room type ${type.name}`}
+                      disabled={saving || type.property_id !== propertyId}
+                      onClick={() => removeRoom("roomType", type)}
+                    >
+                      Remove
+                    </button>
+                  )}
                 </div>
               ))
             )}
@@ -796,6 +849,17 @@ export default function SetupPage() {
                     {roomTypes.find((item) => item.id === room.room_type_id)?.name ??
                       "-"}
                   </span>
+                  {canViewAllProperties() && (
+                    <button
+                      type="button"
+                      style={removePropertyButton}
+                      aria-label={`Remove room ${room.room_number}`}
+                      disabled={saving || room.property_id !== propertyId}
+                      onClick={() => removeRoom("room", room)}
+                    >
+                      Remove
+                    </button>
+                  )}
                 </div>
               ))
             )}
