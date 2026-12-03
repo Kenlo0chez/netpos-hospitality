@@ -8,6 +8,8 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 import { openHtmlDocumentPreview } from "@/src/lib/printPreview";
 
 type Property = {
@@ -101,6 +103,7 @@ const ACTIVE_QUOTE_STATUSES = [
 ];
 
 export default function QuotationsPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -265,6 +268,7 @@ export default function QuotationsPage() {
           payment_reference_instruction,
           invoice_terms
         `)
+        .eq("is_active", true)
         .order("name"),
       supabase
         .from("guests")
@@ -302,30 +306,13 @@ export default function QuotationsPage() {
       return;
     }
 
-    const propertyRows =
-      (propertyResult.data ?? []) as Property[];
+    const propertyRows = scopeProperties((propertyResult.data ?? []) as Property[]);
 
     setProperties(propertyRows);
     setGuests((guestResult.data ?? []) as Guest[]);
     setCompanies((companyResult.data ?? []) as Company[]);
 
-    const rawStaff = sessionStorage.getItem("netpos_staff");
-    let parsedStaff: Staff | null = null;
-
-    if (rawStaff) {
-      try {
-        parsedStaff = JSON.parse(rawStaff) as Staff;
-      } catch {
-        parsedStaff = null;
-      }
-    }
-
-    const firstPropertyId =
-      parsedStaff?.property_id ??
-      propertyRows[0]?.id ??
-      "";
-
-    setPropertyId(firstPropertyId);
+    setPropertyId(getWorkspaceProperty(propertyRows, false));
     setLoading(false);
   }
 
@@ -960,11 +947,15 @@ export default function QuotationsPage() {
               staff?.role !== "owner" &&
               Boolean(staff?.property_id)
             }
-            onChange={(event) =>
-              setPropertyId(event.target.value)
-            }
+            onChange={async (event) => {
+              const next = event.target.value;
+              if (await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, next, properties)) {
+                setPropertyId(next);
+              }
+            }}
             style={heroSelect}
           >
+            {!propertyId && <option value="" disabled>Select property</option>}
             {properties.map((property) => (
               <option
                 key={property.id}
@@ -978,6 +969,7 @@ export default function QuotationsPage() {
           <button
             type="button"
             onClick={openNewQuote}
+            disabled={!propertyId}
             style={newButton}
           >
             + New Quotation

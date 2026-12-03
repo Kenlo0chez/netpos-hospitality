@@ -10,6 +10,8 @@ import {
 
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 
 // =========================================================
 // TYPES
@@ -170,6 +172,7 @@ const PERMISSIONS: {
 // =========================================================
 
 export default function UsersPermissionsPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] =
@@ -245,19 +248,18 @@ export default function UsersPermissionsPage() {
       } = await supabase
         .from("properties")
         .select("id,name")
+        .eq("is_active", true)
         .order("name");
 
       if (error) {
         throw new Error(error.message);
       }
 
-      const rows =
-        (data as Property[]) ?? [];
+      const rows = scopeProperties((data as Property[]) ?? []);
 
       setProperties(rows);
 
-      const firstPropertyId =
-        rows[0]?.id ?? "";
+      const firstPropertyId = getWorkspaceProperty(rows, false);
 
       setPropertyId(firstPropertyId);
 
@@ -280,6 +282,7 @@ export default function UsersPermissionsPage() {
   async function changeProperty(
     value: string
   ) {
+    if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, value, properties))) return;
     setPropertyId(value);
     setMessage("");
     setErrorMessage("");

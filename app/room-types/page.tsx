@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 
 type Property = {
   id: string;
@@ -35,6 +37,7 @@ const ROOM_TYPE_PRESETS = [
 ];
 
 export default function RoomTypesPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const [properties, setProperties] = useState<Property[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
 
@@ -58,11 +61,9 @@ export default function RoomTypesPage() {
       .eq("is_active", true)
       .order("name");
 
-    setProperties(data ?? []);
-
-    if (data && data.length > 0 && !propertyId) {
-      setPropertyId(data[0].id);
-    }
+    const rows = scopeProperties(data ?? []);
+    setProperties(rows);
+    setPropertyId(getWorkspaceProperty(rows, false));
   }
 
   async function loadRoomTypes(selectedPropertyId?: string) {
@@ -168,9 +169,15 @@ export default function RoomTypesPage() {
           <label>Property</label>
           <select
             value={propertyId}
-            onChange={(e) => setPropertyId(e.target.value)}
+            onChange={async (event) => {
+              const next = event.target.value;
+              if (await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, next, properties)) {
+                setPropertyId(next);
+              }
+            }}
             style={{ width: "100%", padding: 11, marginTop: 6 }}
           >
+            {!propertyId && <option value="" disabled>Select property</option>}
             {properties.map((property) => (
               <option key={property.id} value={property.id}>
                 {property.name}

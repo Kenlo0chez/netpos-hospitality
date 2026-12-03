@@ -37,7 +37,7 @@ function workspacePropertyKey(): string | null {
   return staffId ? `netpos_workspace_property:${staffId}` : null;
 }
 
-export function getWorkspaceProperty(properties: WorkspaceProperty[]): string {
+export function getWorkspaceProperty(properties: WorkspaceProperty[], allowAll = true): string {
   const key = workspacePropertyKey();
   let saved = "";
   try {
@@ -47,7 +47,7 @@ export function getWorkspaceProperty(properties: WorkspaceProperty[]): string {
   }
 
   if (saved === ALL_PROPERTIES_ID && canViewAllProperties() && properties.length > 1) {
-    return saved;
+    return allowAll ? saved : "";
   }
   if (properties.some((property) => property.id === saved)) return saved;
   return properties[0]?.id ?? "";

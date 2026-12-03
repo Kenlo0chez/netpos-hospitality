@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 
 // =========================================================
 // TYPES
@@ -50,6 +52,7 @@ type NightRate = {
 // =========================================================
 
 export default function NewQuotationPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -136,8 +139,7 @@ export default function NewQuotationPage() {
         );
       }
 
-      const propertyRows =
-        (propertyData as Property[]) ?? [];
+      const propertyRows = scopeProperties((propertyData as Property[]) ?? []);
 
       setProperties(propertyRows);
 
@@ -185,9 +187,9 @@ export default function NewQuotationPage() {
         (companyData as Company[]) ?? []
       );
 
-      if (propertyRows.length > 0) {
-        const firstProperty =
-          propertyRows[0];
+      const initial = getWorkspaceProperty(propertyRows, false);
+      const firstProperty = propertyRows.find((property) => property.id === initial);
+      if (firstProperty) {
 
         setPropertyId(
           firstProperty.id
@@ -378,9 +380,8 @@ export default function NewQuotationPage() {
   async function changeProperty(
     selectedPropertyId: string
   ) {
-    setPropertyId(
-      selectedPropertyId
-    );
+    if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, selectedPropertyId, properties))) return;
+    setPropertyId(selectedPropertyId);
 
     setNightRates([]);
     setRateMessage("");
@@ -1420,6 +1421,7 @@ export default function NewQuotationPage() {
             }
             style={inputStyle}
           >
+            {!propertyId && <option value="" disabled>Select property</option>}
             {properties.map(
               (property) => (
                 <option

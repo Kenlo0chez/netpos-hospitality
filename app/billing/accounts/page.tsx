@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type ReservationRow = {
   id: string;
@@ -65,7 +66,16 @@ export default function ReservationAccountsPage() {
     setErrorMessage("");
 
     try {
-      const { data: reservations, error: reservationError } = await supabase
+      const propertyResult = await supabase.from("properties").select("id,name").eq("is_active", true).order("name");
+      if (propertyResult.error) throw new Error(propertyResult.error.message);
+
+      const properties = scopeProperties(propertyResult.data ?? []);
+      const activeProperty = getWorkspaceProperty(properties);
+      if (!activeProperty) {
+        setAccounts([]);
+        return;
+      }
+      const query = supabase
         .from("reservations")
         .select(`
           id,
@@ -78,6 +88,12 @@ export default function ReservationAccountsPage() {
           total_amount
         `)
         .order("arrival_date", { ascending: false });
+
+      const { data: reservations, error: reservationError } = await (
+        activeProperty === ALL_PROPERTIES_ID
+          ? query.in("property_id", properties.map((property) => property.id))
+          : query.eq("property_id", activeProperty)
+      );
 
       if (reservationError) throw new Error(reservationError.message);
 

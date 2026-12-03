@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 
 type Property = {
   id: string;
@@ -23,6 +25,7 @@ type RatePlan = {
 };
 
 export default function RatesPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const [properties, setProperties] = useState<Property[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [ratePlans, setRatePlans] = useState<RatePlan[]>([]);
@@ -81,6 +84,7 @@ export default function RatesPage() {
     const { data, error } = await supabase
       .from("properties")
       .select("id,name")
+      .eq("is_active", true)
       .order("name");
 
     if (error) {
@@ -88,11 +92,9 @@ export default function RatesPage() {
       return;
     }
 
-    setProperties(data ?? []);
-
-    if (data && data.length === 1) {
-      setPropertyId(data[0].id);
-    }
+    const rows = scopeProperties(data ?? []);
+    setProperties(rows);
+    setPropertyId(getWorkspaceProperty(rows, false));
   }
 
   async function loadRoomTypes() {
@@ -370,12 +372,15 @@ export default function RatesPage() {
           <Field label="Property">
             <select
               value={propertyId}
-              onChange={(event) =>
-                setPropertyId(event.target.value)
+              onChange={async (event) => {
+              const next = event.target.value;
+              if (await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, next, properties)) {
+                setPropertyId(next);
               }
+            }}
               style={inputStyle}
             >
-              <option value="">
+              <option value="" disabled>
                 Select Property
               </option>
 

@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { supabase } from "@/src/lib/supabase";
-import { scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { scopeProperties, ALL_PROPERTIES_ID, getWorkspaceProperty } from "@/src/lib/propertyAccess";
 import { openPrintPreview } from "@/src/lib/printPreview";
 
 type Tab = "cashbook" | "reconciliation" | "vat" | "payouts" | "income-statement";
@@ -45,6 +46,7 @@ function createRow(): BatchRow {
 function createRows(count = 5) { return Array.from({ length: count }, createRow); }
 
 export default function FinancePage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const [activeTab, setActiveTab] = useState<Tab>("cashbook");
   const [properties, setProperties] = useState<Property[]>([]);
   const [propertyId, setPropertyId] = useState("");
@@ -52,6 +54,7 @@ export default function FinancePage() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [periodStart, setPeriodStart] = useState(() => monthStart());
   const [periodEnd, setPeriodEnd] = useState(today);
+  const unsavedBatches = useRef(new Map<string, BatchRow[]>());
   const [batchRows, setBatchRows] = useState<BatchRow[]>(createRows);
   const [batchNumber] = useState(() => `CB-${today().replaceAll("-", "")}-${String(Date.now()).slice(-4)}`);
   const [loading, setLoading] = useState(true);
@@ -99,14 +102,16 @@ export default function FinancePage() {
 
   useEffect(() => {
     async function initialise() {
-      const savedProperty = sessionStorage.getItem("netpos_property_id") ?? "";
       const { data, error: propertyError } = await supabase.from("properties")
         .select("id,name,vat_rate").eq("is_active", true).order("name");
       if (propertyError) { setError(propertyError.message); setLoading(false); return; }
       const rows = scopeProperties((data as Property[]) ?? []);
       setProperties(rows);
-      const initial = rows.some((item) => item.id === savedProperty) ? savedProperty : rows[0]?.id ?? "";
-      setPropertyId(initial); await restoreDraft(initial); await loadEntries(initial);
+      const initial = getWorkspaceProperty(rows, false);
+      setPropertyId(initial);
+      if (!initial) { setLoading(false); return; }
+      await restoreDraft(initial);
+      await loadEntries(initial);
     }
     initialise();
   }, [loadEntries]);
@@ -162,7 +167,7 @@ export default function FinancePage() {
 
   useEffect(() => {
     function protectUnsavedBatch(event: BeforeUnloadEvent) {
-      if (!hasActiveBatchRows || draftSaved) return;
+      if ((!hasActiveBatchRows || draftSaved) && unsavedBatches.current.size === 0) return;
       event.preventDefault();
       event.returnValue = "";
     }
@@ -171,18 +176,36 @@ export default function FinancePage() {
   }, [draftSaved, hasActiveBatchRows]);
 
   async function restoreDraft(selectedProperty: string) {
-    if (!selectedProperty) { setBatchRows(createRows()); setDraftSaved(false); return; }
+    const unsaved = unsavedBatches.current.get(selectedProperty);
+    if (unsaved) {
+      unsavedBatches.current.delete(selectedProperty);
+      setBatchRows(unsaved);
+      setDraftSaved(false);
+      return;
+    }
     const { data, error: draftError } = await supabase.from("finance_batch_drafts").select("rows").eq("property_id", selectedProperty).maybeSingle();
     if (!draftError && Array.isArray(data?.rows) && data.rows.length > 0) {
       setBatchRows(data.rows as BatchRow[]); setDraftSaved(true); return;
     }
-    const saved = localStorage.getItem(`netpos_finance_batch_${selectedProperty}`);
-    try { setBatchRows(saved ? JSON.parse(saved) as BatchRow[] : createRows()); setDraftSaved(Boolean(saved)); }
+    try {
+      const saved = localStorage.getItem(`netpos_finance_batch_${selectedProperty}`);
+      setBatchRows(saved ? JSON.parse(saved) as BatchRow[] : createRows());
+      setDraftSaved(Boolean(saved));
+    }
     catch { setBatchRows(createRows()); setDraftSaved(false); }
   }
   async function changeProperty(next: string) {
-    setPropertyId(next); sessionStorage.setItem("netpos_property_id", next);
-    await restoreDraft(next); await loadEntries(next);
+    if (loading || processing || !(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, next, properties))) return;
+    if (propertyId && hasActiveBatchRows && !draftSaved) {
+      unsavedBatches.current.set(propertyId, batchRows);
+    }
+    setLoading(true);
+    setPropertyId(next);
+    setEntries([]);
+    setInvoices([]);
+    setMessage("");
+    await restoreDraft(next);
+    await loadEntries(next);
   }
   function updateRow(id: string, field: keyof BatchRow, value: string) {
     setBatchRows((rows) => rows.map((row) => {
@@ -299,11 +322,12 @@ export default function FinancePage() {
   return <main style={page}><section style={shell}>
     <header style={header}><div><div style={eyebrow}>FINANCE CONTROL</div><h1 style={title}>{activeSection.label}</h1>
       <p style={subtitle}>{activeSection.hint}</p></div>
-      <div style={headerControls}><select value={propertyId} onChange={(e) => changeProperty(e.target.value)} style={propertySelect} aria-label="Property">
+      <div style={headerControls}><select value={propertyId} onChange={(e) => changeProperty(e.target.value)} style={propertySelect} aria-label="Property" disabled={loading || processing}>
+        {!propertyId && <option value="" disabled>Select property</option>}
         {properties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}</select>
         <label style={dateLabel}>From<input type="date" value={periodStart} max={periodEnd} onChange={(event) => setPeriodStart(event.target.value)} style={dateInput} /></label>
         <label style={dateLabel}>To<input type="date" value={periodEnd} min={periodStart} onChange={(event) => setPeriodEnd(event.target.value)} style={dateInput} /></label>
-        <button style={previewButton} onClick={previewFinanceReport}>PDF Preview</button></div>
+        <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading}>PDF Preview</button></div>
     </header>
 
     <div style={financeWorkspace}>
@@ -316,7 +340,9 @@ export default function FinancePage() {
         </button>)}
       </nav>
 
-      <div style={financePageContent}>
+      {loading ? <div role="status">Loading finance data…</div> : !propertyId ? (
+        <div style={panel}>{error || "Select a property to open Finance."}</div>
+      ) : <div style={financePageContent}>
         <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
           <Metric label="Expenses & Payouts" value={money(totals.expenses)} tone="red" />
           <Metric label="Net Cashbook" value={money(totals.balance)} tone={totals.balance >= 0 ? "blue" : "red"} />
@@ -391,7 +417,7 @@ export default function FinancePage() {
           <div style={profitRow}><div><span style={profitLabel}>NET PROFIT / (LOSS)</span><div style={profitHint}>Revenue less operating expenses</div></div><strong style={{ ...profitValue, color: statement.profit >= 0 ? "#0D5598" : "#B42318" }}>{money(statement.profit)}</strong></div>
           <p style={note}>Management report only. Draft and void invoices are excluded. Configure formal accounting periods and adjustments before using this as a statutory financial statement.</p>
         </section>}
-      </div>
+      </div>}
     </div>
   </section></main>;
 }

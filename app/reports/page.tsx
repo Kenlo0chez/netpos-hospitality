@@ -9,10 +9,8 @@ import {
 
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import {
-  canViewAllProperties,
-  scopeProperties,
-} from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { canViewAllProperties, scopeProperties, getWorkspaceProperty, ALL_PROPERTIES_ID } from "@/src/lib/propertyAccess";
 import { openHtmlDocumentPreview } from "@/src/lib/printPreview";
 
 // =========================================================
@@ -118,13 +116,13 @@ type PieItem = {
   amount?: number;
 };
 
-const ALL_PROPERTIES = "__all_properties__";
 
 // =========================================================
 // PAGE
 // =========================================================
 
 export default function ReportsPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -169,6 +167,7 @@ export default function ReportsPage() {
       const { data, error } = await supabase
         .from("properties")
         .select("id,name")
+        .eq("is_active", true)
         .order("name");
 
       if (error) {
@@ -178,10 +177,7 @@ export default function ReportsPage() {
       const rows = scopeProperties((data as Property[]) ?? []);
       setProperties(rows);
 
-      const initialPropertyId =
-        canViewAllProperties() && rows.length > 1
-          ? ALL_PROPERTIES
-          : rows[0]?.id ?? "";
+      const initialPropertyId = getWorkspaceProperty(rows);
       setPropertyId(initialPropertyId);
 
       if (initialPropertyId) {
@@ -274,7 +270,7 @@ export default function ReportsPage() {
         `)
         .neq("status", "void");
 
-      const isAllProperties = selectedPropertyId === ALL_PROPERTIES;
+      const isAllProperties = selectedPropertyId === ALL_PROPERTIES_ID;
 
       const [
         guestResult,
@@ -384,6 +380,7 @@ export default function ReportsPage() {
   }
 
   async function changeProperty(value: string) {
+    if (!(await confirmWorkspaceProperty(propertyId, value, properties))) return;
     setPropertyId(value);
     await runReport(value, startDate, endDate);
   }
@@ -836,7 +833,7 @@ export default function ReportsPage() {
   ).length;
 
   const selectedPropertyName =
-    propertyId === ALL_PROPERTIES
+    propertyId === ALL_PROPERTIES_ID
       ? "All Properties"
       : properties.find((property) => property.id === propertyId)?.name ??
         "Selected Property";
@@ -996,7 +993,7 @@ export default function ReportsPage() {
         (row) => `
           <tr>
             <td>${escapeHtml(
-              propertyId === ALL_PROPERTIES
+              propertyId === ALL_PROPERTIES_ID
                 ? `${row.propertyName} · ${row.roomNumber}`
                 : row.roomNumber
             )}</td>
@@ -1290,7 +1287,7 @@ export default function ReportsPage() {
   </div>
 
   ${
-    propertyId === ALL_PROPERTIES
+    propertyId === ALL_PROPERTIES_ID
       ? `<div class="section">
     <h2>Property Performance</h2>
     <table>
@@ -1402,7 +1399,7 @@ export default function ReportsPage() {
               style={headerSelect}
             >
               {canViewAllProperties() && properties.length > 1 && (
-                <option value={ALL_PROPERTIES}>
+                <option value={ALL_PROPERTIES_ID}>
                   All Properties
                 </option>
               )}
@@ -1719,7 +1716,7 @@ export default function ReportsPage() {
             </section>
           </div>
 
-          {propertyId === ALL_PROPERTIES && (
+          {propertyId === ALL_PROPERTIES_ID && (
             <section style={panel}>
                 <PanelHeader
                   title="Property Performance"
@@ -1783,7 +1780,7 @@ export default function ReportsPage() {
                     style={roomTableRow}
                   >
                     <strong style={roomNumberText}>
-                      {propertyId === ALL_PROPERTIES
+                      {propertyId === ALL_PROPERTIES_ID
                         ? `${row.propertyName} · ${row.roomNumber}`
                         : row.roomNumber}
                     </strong>

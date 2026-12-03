@@ -15,6 +15,7 @@ import {
 } from "next/navigation";
 
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 // =========================================================
 // TYPES
@@ -227,6 +228,15 @@ export default function GuestsPage() {
     setErrorMessage("");
 
     try {
+      const propertyResult = await supabase.from("properties").select("id,name").eq("is_active", true).order("name");
+      if (propertyResult.error) throw new Error(propertyResult.error.message);
+
+      const properties = scopeProperties(propertyResult.data ?? []);
+      const activeProperty = getWorkspaceProperty(properties);
+      const propertyIds = activeProperty === ALL_PROPERTIES_ID
+        ? properties.map((property) => property.id)
+        : activeProperty ? [activeProperty] : [];
+
       const [
         companyResult,
         guestResult,
@@ -260,26 +270,19 @@ export default function GuestsPage() {
           .order("last_name")
           .order("first_name"),
 
-        supabase
-          .from("reservations")
-          .select(`
-            id,
-            guest_id,
-            reservation_number,
-            status,
-            arrival_date,
-            departure_date,
-            total_amount
-          `),
+        propertyIds.length
+          ? supabase
+              .from("reservations")
+              .select("id,guest_id,reservation_number,status,arrival_date,departure_date,total_amount")
+              .in("property_id", propertyIds)
+          : { data: [], error: null },
 
-        supabase
-          .from("payments")
-          .select(`
-            id,
-            reservation_id,
-            transaction_type,
-            amount
-          `),
+        propertyIds.length
+          ? supabase
+              .from("payments")
+              .select("id,reservation_id,transaction_type,amount")
+              .in("property_id", propertyIds)
+          : { data: [], error: null },
       ]);
 
       if (companyResult.error) {

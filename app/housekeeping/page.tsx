@@ -8,6 +8,8 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 
 type Property = {
   id: string;
@@ -24,6 +26,7 @@ type Room = {
 };
 
 export default function HousekeepingPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -45,18 +48,18 @@ export default function HousekeepingPage() {
       const { data, error } = await supabase
         .from("properties")
         .select("id,name")
+        .eq("is_active", true)
         .order("name");
 
       if (error) throw new Error(error.message);
 
-      const rows = (data as Property[]) ?? [];
+      const rows = scopeProperties((data as Property[]) ?? []);
 
       setProperties(rows);
 
-      if (rows.length > 0) {
-        setPropertyId(rows[0].id);
-        await loadRooms(rows[0].id);
-      }
+      const initial = getWorkspaceProperty(rows, false);
+      setPropertyId(initial);
+      if (initial) await loadRooms(initial);
     } catch (error) {
       setErrorMessage(
         error instanceof Error
@@ -96,10 +99,17 @@ export default function HousekeepingPage() {
   }
 
   async function changeProperty(value: string) {
+    if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, value, properties))) return;
+    setLoading(true);
+    setRooms([]);
     setPropertyId(value);
     setMessage("");
     setErrorMessage("");
-    await loadRooms(value);
+    try {
+      await loadRooms(value);
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function setHousekeepingStatus(
@@ -252,6 +262,7 @@ export default function HousekeepingPage() {
           }
           style={select}
         >
+          {!propertyId && <option value="" disabled>Select property</option>}
           {properties.map((property) => (
             <option key={property.id} value={property.id}>
               {property.name}

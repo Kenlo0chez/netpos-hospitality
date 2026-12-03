@@ -9,7 +9,8 @@ import {
 
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { scopeProperties, ALL_PROPERTIES_ID, getWorkspaceProperty } from "@/src/lib/propertyAccess";
 import { openHtmlDocumentPreview } from "@/src/lib/printPreview";
 
 // =========================================================
@@ -77,6 +78,7 @@ type ReportLine = {
 // =========================================================
 
 export default function XReportPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] =
@@ -132,6 +134,7 @@ export default function XReportPage() {
         await supabase
           .from("properties")
           .select("id,name")
+          .eq("is_active", true)
           .order("name");
 
       if (error) {
@@ -144,8 +147,7 @@ export default function XReportPage() {
 
       setProperties(rows);
 
-      const firstPropertyId =
-        rows[0]?.id ?? "";
+      const firstPropertyId = getWorkspaceProperty(rows, false);
 
       setPropertyId(firstPropertyId);
 
@@ -168,6 +170,7 @@ export default function XReportPage() {
   async function changeProperty(
     value: string
   ) {
+    if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, value, properties))) return;
     setPropertyId(value);
     setMessage("");
     setErrorMessage("");
@@ -1098,6 +1101,7 @@ export default function XReportPage() {
               }
               style={propertySelect}
             >
+              {!propertyId && <option value="" disabled>Select property</option>}
               {properties.map(
                 (property) => (
                   <option
