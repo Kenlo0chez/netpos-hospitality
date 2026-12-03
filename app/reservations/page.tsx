@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { scopeProperties } from "@/src/lib/propertyAccess";
+import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -109,6 +109,7 @@ export default function ReservationsPage() {
     const { data, error } = await supabase
       .from("properties")
       .select("id,name")
+      .eq("is_active", true)
       .order("name");
 
     if (error) {
@@ -120,9 +121,8 @@ export default function ReservationsPage() {
 
     setProperties(rows);
 
-    if (rows.length === 1) {
-      setPropertyId(rows[0].id);
-    }
+    const workspaceId = getWorkspaceProperty(rows);
+    setPropertyId(workspaceId === ALL_PROPERTIES_ID ? "" : workspaceId);
 
     return rows.map((property) => property.id);
   }
@@ -296,6 +296,11 @@ export default function ReservationsPage() {
     selection: DateSelection,
     departureDate: string
   ) {
+    if (selection.propertyId !== propertyId) {
+      if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, selection.propertyId, properties)) return;
+      setPropertyId(selection.propertyId);
+    }
+    rememberWorkspaceProperty(selection.propertyId);
     const params = new URLSearchParams();
 
     params.set("propertyId", selection.propertyId);
@@ -549,7 +554,9 @@ export default function ReservationsPage() {
           <select
             value={propertyId}
             onChange={(event) => {
-              setPropertyId(event.target.value);
+              const nextId = event.target.value;
+              if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId || ALL_PROPERTIES_ID, properties)) return;
+              setPropertyId(nextId);
               setDateSelection(null);
             }}
             style={controlSelect}

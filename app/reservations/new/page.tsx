@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -242,7 +243,7 @@ export default function NewReservationPage() {
       return;
     }
 
-    const rows = (data as Property[]) ?? [];
+    const rows = scopeProperties((data as Property[]) ?? []);
     setProperties(rows);
 
     if (
@@ -255,9 +256,8 @@ export default function NewReservationPage() {
       return;
     }
 
-    if (rows.length === 1) {
-      setPropertyId(rows[0].id);
-    }
+    const workspaceId = getWorkspaceProperty(rows);
+    setPropertyId(workspaceId === ALL_PROPERTIES_ID ? "" : workspaceId);
   }
 
   async function loadGuests() {
@@ -932,8 +932,13 @@ export default function NewReservationPage() {
 
     setSaving(false);
 
-    router.push("/reservations");
+    returnToBoard();
     router.refresh();
+  }
+
+  function returnToBoard() {
+    rememberWorkspaceProperty(propertyId);
+    router.push("/reservations");
   }
 
   function findPrimaryRate() {
@@ -996,9 +1001,7 @@ export default function NewReservationPage() {
         <div style={headerRight}>
           <button
             type="button"
-            onClick={() =>
-              router.push("/reservations")
-            }
+            onClick={returnToBoard}
             style={backToBoardButton}
           >
             ← Availability Board
@@ -1037,17 +1040,19 @@ export default function NewReservationPage() {
               <select
                 value={propertyId}
                 onChange={(event) => {
+                  const nextId = event.target.value;
+                  if (!confirmWorkspaceProperty(propertyId, nextId, properties)) return;
                   prefillRoomTypeId.current = "";
                   prefillRoomId.current = "";
 
-                  setPropertyId(event.target.value);
+                  setPropertyId(nextId);
                   setRoomTypeId("");
                   setRoomId("");
                   setCalendarRoomLocked(false);
                 }}
                 style={inputStyle}
               >
-                <option value="">
+                <option value="" disabled>
                   Select Property
                 </option>
 

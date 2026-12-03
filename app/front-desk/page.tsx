@@ -10,7 +10,7 @@ import {
 
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { canViewAllProperties, scopeProperties } from "@/src/lib/propertyAccess";
+import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 // =========================================================
 // TYPES
@@ -112,7 +112,6 @@ export default function FrontDeskPage() {
   const [errorMessage, setErrorMessage] = useState("");
 
   const today = getTodayString();
-  const ALL_PROPERTIES_ID = "__all_properties__";
 
   useEffect(() => {
     initialisePage();
@@ -126,6 +125,7 @@ export default function FrontDeskPage() {
       const { data, error } = await supabase
         .from("properties")
         .select("id,name")
+        .eq("is_active", true)
         .order("name");
 
       if (error) {
@@ -136,12 +136,7 @@ export default function FrontDeskPage() {
 
       setProperties(propertyRows);
 
-      const initialPropertyId =
-        canViewAllProperties() && propertyRows.length > 1
-          ? ALL_PROPERTIES_ID
-          : propertyRows.length === 1
-          ? propertyRows[0].id
-          : "";
+      const initialPropertyId = getWorkspaceProperty(propertyRows);
 
       setPropertyId(initialPropertyId);
 
@@ -358,6 +353,8 @@ export default function FrontDeskPage() {
   async function changeProperty(
     value: string
   ) {
+    if (!confirmWorkspaceProperty(propertyId, value, properties)) return;
+
     setPropertyId(value);
     setMessage("");
     setErrorMessage("");
