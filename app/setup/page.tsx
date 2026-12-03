@@ -509,6 +509,47 @@ export default function SetupPage() {
     await loadPropertyWorkspace(propertyId);
   }
 
+  async function changeRoomType(room: Room, nextTypeId: string) {
+    const nextType = roomTypes.find(
+      (type) => type.id === nextTypeId && type.property_id === propertyId
+    );
+
+    if (saving || room.property_id !== propertyId || !nextType || nextTypeId === room.room_type_id) {
+      return;
+    }
+
+    setSaving(true);
+    setMessage("");
+    setErrorMessage("");
+
+    try {
+      const { data, error } = await supabase
+        .from("rooms")
+        .update({ room_type_id: nextTypeId })
+        .eq("id", room.id)
+        .eq("property_id", propertyId)
+        .eq("room_type_id", room.room_type_id)
+        .select("id,room_type_id")
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!data) {
+        throw new Error("Could not update this room. Refresh Setup and check your access before trying again.");
+      }
+
+      setRooms((currentRooms) =>
+        currentRooms.map((item) =>
+          item.id === data.id ? { ...item, room_type_id: data.room_type_id } : item
+        )
+      );
+      setMessage(`Room ${room.room_number} changed to ${nextType.name}.`);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not change the room type.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function addRate(event: FormEvent) {
     event.preventDefault();
 
@@ -842,16 +883,26 @@ export default function SetupPage() {
               <div style={emptyState}>No physical rooms configured.</div>
             ) : (
               rooms.map((room) => (
-                <div key={room.id} style={listRow}>
+                <div key={room.id} style={physicalRoomRow}>
                   <div>
                     <strong>Room {room.room_number}</strong>
                     <div style={smallText}>{room.room_name || "No room name"}</div>
                   </div>
 
-                  <span>
-                    {roomTypes.find((item) => item.id === room.room_type_id)?.name ??
-                      "-"}
-                  </span>
+                  <select
+                    aria-label={`Room type for Room ${room.room_number}`}
+                    value={room.room_type_id}
+                    onChange={(event) => void changeRoomType(room, event.target.value)}
+                    disabled={saving || room.property_id !== propertyId}
+                    style={input}
+                  >
+                    {!roomTypes.some((type) => type.id === room.room_type_id) && (
+                      <option value={room.room_type_id} disabled>Current type unavailable</option>
+                    )}
+                    {roomTypes.filter((type) => type.property_id === room.property_id).map((type) => (
+                      <option key={type.id} value={type.id}>{type.name}</option>
+                    ))}
+                  </select>
                   {canViewAllProperties() && (
                     <button
                       type="button"
@@ -1350,6 +1401,13 @@ const listRow: CSSProperties = {
   padding: "8px 2px",
   borderBottom: "1px solid #EDF1F5",
   fontSize: 9,
+};
+
+const physicalRoomRow: CSSProperties = {
+  ...listRow,
+  display: "grid",
+  gridTemplateColumns: "minmax(0, 1fr) minmax(90px, 145px) auto",
+  alignItems: "center",
 };
 
 const rateRow: CSSProperties = {
