@@ -18,6 +18,8 @@ type Property = {
   vat_number: string | null;
   vat_rate: number | null;
   town: string | null;
+  address_line_1: string | null;
+  address_line_2: string | null;
   bank_name: string | null;
   bank_account_name: string | null;
   bank_account_number: string | null;
@@ -44,6 +46,15 @@ type RoomType = {
   id: string;
   name: string;
   base_rate: number | null;
+};
+
+type StandardRate = {
+  room_type_id: string;
+  nightly_rate: number;
+  single_occupancy_rate: number | null;
+  double_occupancy_rate: number | null;
+  extra_adult_rate: number | null;
+  extra_child_rate: number | null;
 };
 
 type Room = {
@@ -95,6 +106,7 @@ export default function QuotationsPage() {
   const [properties, setProperties] = useState<Property[]>([]);
   const [guests, setGuests] = useState<Guest[]>([]);
   const [companies, setCompanies] = useState<Company[]>([]);
+  const [standardRates, setStandardRates] = useState<StandardRate[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [quotes, setQuotes] = useState<Quotation[]>([]);
@@ -198,6 +210,7 @@ export default function QuotationsPage() {
 
   useEffect(() => {
     if (!propertyId) {
+      setStandardRates([]);
       setRoomTypes([]);
       setRooms([]);
       return;
@@ -213,11 +226,7 @@ export default function QuotationsPage() {
       return;
     }
 
-    const type = roomTypes.find((x) => x.id === roomTypeId);
-
-    if (type) {
-      setNightlyRate(Number(type.base_rate ?? 0));
-    }
+    if (editingQuoteId) return;
 
     const firstMatchingRoom = rooms.find(
       (x) =>
@@ -226,7 +235,7 @@ export default function QuotationsPage() {
     );
 
     setRoomId(firstMatchingRoom?.id ?? "");
-  }, [roomTypeId, roomTypes, rooms]);
+  }, [editingQuoteId, roomTypeId, rooms]);
 
   async function loadBaseData() {
     setLoading(true);
@@ -247,6 +256,8 @@ export default function QuotationsPage() {
           vat_number,
           vat_rate,
           town,
+          address_line_1,
+          address_line_2,
           bank_name,
           bank_account_name,
           bank_account_number,
@@ -319,7 +330,7 @@ export default function QuotationsPage() {
   }
 
   async function loadPropertyData(id: string) {
-    const [typeResult, roomResult] = await Promise.all([
+    const [typeResult, roomResult, rateResult] = await Promise.all([
       supabase
         .from("room_types")
         .select("id,name,base_rate")
@@ -337,6 +348,16 @@ export default function QuotationsPage() {
         .eq("property_id", id)
         .eq("operational_status", "active")
         .order("room_number"),
+      supabase
+        .from("room_rates")
+        .select("room_type_id,nightly_rate,single_occupancy_rate,double_occupancy_rate,extra_adult_rate,extra_child_rate,rate_plans!inner(code)")
+        .eq("property_id", id)
+        .eq("is_active", true)
+        .eq("rate_plans.is_active", true)
+        .eq("rate_plans.code", "STANDARD")
+        .is("rate_date", null)
+        .order("created_at", { ascending: false })
+        .order("id"),
     ]);
 
     if (typeResult.error) {
@@ -349,6 +370,11 @@ export default function QuotationsPage() {
       return;
     }
 
+    if (rateResult.error) {
+      setError(rateResult.error.message);
+    }
+
+    setStandardRates((rateResult.data ?? []) as StandardRate[]);
     const typeRows = (typeResult.data ?? []) as RoomType[];
     const roomRows = (roomResult.data ?? []) as Room[];
 
@@ -401,6 +427,20 @@ export default function QuotationsPage() {
     setQuotes((data ?? []) as Quotation[]);
   }
 
+  function suggestedRate(typeId: string, adultCount: number, childCount: number) {
+    const rate = standardRates.find((row) => row.room_type_id === typeId);
+    const baseRate = Number(roomTypes.find((type) => type.id === typeId)?.base_rate ?? 0);
+    if (!rate) return baseRate;
+
+    const occupancyRate = adultCount > 1
+      ? rate.double_occupancy_rate
+      : rate.single_occupancy_rate;
+
+    return Number(occupancyRate || rate.nightly_rate || baseRate)
+      + Math.max(adultCount - 2, 0) * Number(rate.extra_adult_rate ?? 0)
+      + childCount * Number(rate.extra_child_rate ?? 0);
+  }
+
   function openNewQuote() {
     setMessage("");
     setError("");
@@ -417,7 +457,7 @@ export default function QuotationsPage() {
 
     if (roomTypes[0]) {
       setRoomTypeId(roomTypes[0].id);
-      setNightlyRate(Number(roomTypes[0].base_rate ?? 0));
+      setNightlyRate(suggestedRate(roomTypes[0].id, 1, 0));
     }
 
     setShowForm(true);
@@ -725,6 +765,8 @@ export default function QuotationsPage() {
         <div class="document-header">
           <div>
             <div class="property-name">${escapeHtml(property?.name ?? "Netpos Hospitality")}</div>
+            ${property?.address_line_1 ? `<div>${escapeHtml(property.address_line_1)}</div>` : ""}
+            ${property?.address_line_2 ? `<div>${escapeHtml(property.address_line_2)}</div>` : ""}
             ${property?.town ? `<div>${escapeHtml(property.town)}</div>` : ""}
             ${property?.phone ? `<div>Tel: ${escapeHtml(property.phone)}</div>` : ""}
             ${property?.email ? `<div>Email: ${escapeHtml(property.email)}</div>` : ""}
@@ -1289,9 +1331,12 @@ export default function QuotationsPage() {
               <Field label="Room Type">
                 <select
                   value={roomTypeId}
-                  onChange={(event) =>
-                    setRoomTypeId(event.target.value)
-                  }
+                  onChange={(event) => {
+                    const typeId = event.target.value;
+                    setRoomTypeId(typeId);
+                    setRoomId(rooms.find((room) => room.room_type_id === typeId)?.id ?? "");
+                    setNightlyRate(suggestedRate(typeId, adults, children));
+                  }}
                   style={input}
                 >
                   <option value="">
@@ -1343,14 +1388,13 @@ export default function QuotationsPage() {
                   type="number"
                   min={1}
                   value={adults}
-                  onChange={(event) =>
-                    setAdults(
-                      Math.max(
-                        1,
-                        Number(event.target.value)
-                      )
-                    )
-                  }
+                  onChange={(event) => {
+                    const count = Math.max(1, Number(event.target.value));
+                    setAdults(count);
+                    if (standardRates.some((rate) => rate.room_type_id === roomTypeId)) {
+                      setNightlyRate(suggestedRate(roomTypeId, count, children));
+                    }
+                  }}
                   style={input}
                 />
               </Field>
@@ -1360,14 +1404,13 @@ export default function QuotationsPage() {
                   type="number"
                   min={0}
                   value={children}
-                  onChange={(event) =>
-                    setChildren(
-                      Math.max(
-                        0,
-                        Number(event.target.value)
-                      )
-                    )
-                  }
+                  onChange={(event) => {
+                    const count = Math.max(0, Number(event.target.value));
+                    setChildren(count);
+                    if (standardRates.some((rate) => rate.room_type_id === roomTypeId)) {
+                      setNightlyRate(suggestedRate(roomTypeId, adults, count));
+                    }
+                  }}
                   style={input}
                 />
               </Field>
