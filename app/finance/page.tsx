@@ -1,22 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { supabase } from "@/src/lib/supabase";
 import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 import { scopeProperties, ALL_PROPERTIES_ID, getWorkspaceProperty } from "@/src/lib/propertyAccess";
 import { openPrintPreview } from "@/src/lib/printPreview";
+import { buildAccountStatement, type Account, type FinanceEntry, type MatchStatus, type PostingType, type StatementLine } from "@/src/lib/financeLedger";
 
-type Tab = "cashbook" | "reconciliation" | "vat" | "payouts" | "income-statement";
-type EntryType = "income" | "expense" | "payout";
-type Property = { id: string; name: string; vat_rate: number };
-type FinanceEntry = {
-  id: string; property_id: string; entry_date: string; entry_type: EntryType;
-  category: string; description: string; payment_method: string; reference: string | null;
-  amount: number; vat_amount: number; bank_status: "unmatched" | "matched" | "excluded";
-  bank_reference: string | null;
-};
+type Tab = "cashbook" | "account-statement" | "reconciliation" | "vat" | "payouts" | "income-statement";
+type EntryType = PostingType;
+type Property = { id: string; name: string; vat_rate: number; currency_code: string };
 type BatchRow = {
-  id: string; entry_date: string; entry_type: EntryType; reference: string;
+  id: string; entry_date: string; entry_type: EntryType; reference: string; account_id?: string;
   description: string; category: string; payment_method: string; amount: string; vat_amount: string;
 };
 type Invoice = {
@@ -27,6 +22,7 @@ type Invoice = {
 
 const tabs: { id: Tab; label: string; hint: string }[] = [
   { id: "cashbook", label: "Cashbook", hint: "Batch processing" },
+  { id: "account-statement", label: "Account Statement", hint: "Bank, petty cash and transfers" },
   { id: "reconciliation", label: "Bank Reconciliation", hint: "Match bank activity" },
   { id: "vat", label: "VAT Report", hint: "VAT collected and paid" },
   { id: "payouts", label: "Payouts", hint: "Cash paid out" },
@@ -50,6 +46,9 @@ export default function FinancePage() {
   const [activeTab, setActiveTab] = useState<Tab>("cashbook");
   const [properties, setProperties] = useState<Property[]>([]);
   const [propertyId, setPropertyId] = useState("");
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountId, setAccountId] = useState("");
+  const transferId = useRef<string | null>(null);
   const [entries, setEntries] = useState<FinanceEntry[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [periodStart, setPeriodStart] = useState(() => monthStart());
@@ -86,24 +85,45 @@ export default function FinancePage() {
   const loadEntries = useCallback(async (selectedProperty: string) => {
     if (!selectedProperty) return;
     setLoading(true); setError("");
-    const [entryResult, invoiceResult] = await Promise.all([
-      supabase.from("finance_entries")
-        .select("id,property_id,entry_date,entry_type,category,description,payment_method,reference,amount,vat_amount,bank_status,bank_reference")
-        .eq("property_id", selectedProperty).order("entry_date", { ascending: false }).order("created_at", { ascending: false }),
+    const financeRows: FinanceEntry[] = [];
+    const pageSize = 500;
+    const loadFinanceRows = async () => {
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabase.from("finance_entries")
+          .select("id,property_id,entry_date,created_at,entry_type,category,description,payment_method,reference,amount,vat_amount,bank_status,bank_reference,account_id,destination_account_id,destination_bank_status,destination_bank_reference")
+          .eq("property_id", selectedProperty)
+          .order("entry_date", { ascending: false })
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(offset, offset + pageSize - 1);
+
+        if (error) return error.message;
+        financeRows.push(...(data ?? []) as FinanceEntry[]);
+        if (!data || data.length < pageSize) return null;
+      }
+    };
+    const [entryError, invoiceResult, accountResult] = await Promise.all([
+      loadFinanceRows(),
       supabase.from("invoices")
         .select("id,property_id,invoice_number,invoice_date,status,total_amount,vat_amount")
         .eq("property_id", selectedProperty).neq("status", "void").neq("status", "draft")
         .order("invoice_date", { ascending: false }),
+      supabase.from("bank_accounts")
+        .select("id,account_name,bank_name,account_kind,currency_code,opening_balance,is_active")
+        .eq("property_id", selectedProperty)
+        .order("account_kind").order("account_name"),
     ]);
-    if (entryResult.error || invoiceResult.error) setError(entryResult.error?.message ?? invoiceResult.error?.message ?? "Unable to load finance data.");
-    setEntries((entryResult.data as FinanceEntry[]) ?? []);
-    setInvoices((invoiceResult.data as Invoice[]) ?? []); setLoading(false);
+    setError(entryError ?? invoiceResult.error?.message ?? accountResult.error?.message ?? "");
+    setEntries(entryError ? [] : financeRows);
+    setInvoices((invoiceResult.data as Invoice[]) ?? []);
+    setAccounts((accountResult.data as Account[]) ?? []);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
     async function initialise() {
       const { data, error: propertyError } = await supabase.from("properties")
-        .select("id,name,vat_rate").eq("is_active", true).order("name");
+        .select("id,name,vat_rate,currency_code").eq("is_active", true).order("name");
       if (propertyError) { setError(propertyError.message); setLoading(false); return; }
       const rows = scopeProperties((data as Property[]) ?? []);
       setProperties(rows);
@@ -118,19 +138,25 @@ export default function FinancePage() {
 
   const periodEntries = useMemo(() => entries.filter((entry) =>
     entry.entry_date >= periodStart && entry.entry_date <= periodEnd), [entries, periodStart, periodEnd]);
+  const operatingEntries = useMemo(() => periodEntries.filter((entry) => entry.entry_type !== "transfer"), [periodEntries]);
+  const selectedAccount = accounts.find((account) => account.id === accountId);
+  const accountStatement = useMemo(
+    () => buildAccountStatement(entries, selectedAccount, periodStart, periodEnd),
+    [entries, selectedAccount, periodStart, periodEnd]
+  );
   const filtered = useMemo(() => activeTab === "payouts"
     ? periodEntries.filter((entry) => entry.entry_type === "payout") : periodEntries, [activeTab, periodEntries]);
   const totals = useMemo(() => {
     const income = periodEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.amount), 0);
-    const expenses = periodEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.amount), 0);
+    const expenses = operatingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.amount), 0);
     const outputVat = periodEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.vat_amount), 0);
-    const inputVat = periodEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.vat_amount), 0);
+    const inputVat = operatingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.vat_amount), 0);
     return { income, expenses, balance: income - expenses, outputVat, inputVat, vatDue: outputVat - inputVat };
-  }, [periodEntries]);
+  }, [periodEntries, operatingEntries]);
   const reconciliation = useMemo(() => {
-    const matched = periodEntries.filter((entry) => entry.bank_status === "matched");
-    const unmatched = periodEntries.filter((entry) => entry.bank_status === "unmatched");
-    const excluded = periodEntries.filter((entry) => entry.bank_status === "excluded");
+    const matched = accountStatement.lines.filter((line) => line.status === "matched");
+    const unmatched = accountStatement.lines.filter((line) => line.status === "unmatched");
+    const excluded = accountStatement.lines.filter((line) => line.status === "excluded");
     const eligible = matched.length + unmatched.length;
     return {
       matched: matched.length,
@@ -138,7 +164,7 @@ export default function FinancePage() {
       excluded: excluded.length,
       progress: eligible > 0 ? (matched.length / eligible) * 100 : 0,
     };
-  }, [periodEntries]);
+  }, [accountStatement]);
   const batchTotals = useMemo(() => batchRows.reduce((total, row) => {
     const amount = Number(row.amount) || 0;
     return { debit: total.debit + (row.entry_type === "income" ? 0 : amount),
@@ -151,7 +177,7 @@ export default function FinancePage() {
     const accommodationRevenue = periodInvoices.reduce((sum, invoice) => sum + Math.max(0, Number(invoice.total_amount) - Number(invoice.vat_amount)), 0);
     const otherIncome = periodEntries.filter((entry) => entry.entry_type === "income")
       .reduce((sum, entry) => sum + Math.max(0, Number(entry.amount) - Number(entry.vat_amount)), 0);
-    const expenseGroups = periodEntries.filter((entry) => entry.entry_type !== "income").reduce<Record<string, number>>((groups, entry) => {
+    const expenseGroups = operatingEntries.filter((entry) => entry.entry_type !== "income").reduce<Record<string, number>>((groups, entry) => {
       const category = entry.category.trim() || "Uncategorised";
       groups[category] = (groups[category] ?? 0) + Math.max(0, Number(entry.amount) - Number(entry.vat_amount));
       return groups;
@@ -162,8 +188,8 @@ export default function FinancePage() {
     return { accommodationRevenue, otherIncome, revenue, expenses, profit,
       margin: revenue > 0 ? (profit / revenue) * 100 : 0,
       expenseGroups: Object.entries(expenseGroups).sort((a, b) => b[1] - a[1]),
-      invoiceCount: periodInvoices.length, entryCount: periodEntries.length };
-  }, [periodEntries, invoices, periodStart, periodEnd]);
+      invoiceCount: periodInvoices.length, entryCount: operatingEntries.length };
+  }, [periodEntries, operatingEntries, invoices, periodStart, periodEnd]);
 
   useEffect(() => {
     function protectUnsavedBatch(event: BeforeUnloadEvent) {
@@ -180,16 +206,23 @@ export default function FinancePage() {
     if (unsaved) {
       unsavedBatches.current.delete(selectedProperty);
       setBatchRows(unsaved);
+      setAccountId(unsaved[0]?.account_id ?? "");
       setDraftSaved(false);
       return;
     }
     const { data, error: draftError } = await supabase.from("finance_batch_drafts").select("rows").eq("property_id", selectedProperty).maybeSingle();
     if (!draftError && Array.isArray(data?.rows) && data.rows.length > 0) {
-      setBatchRows(data.rows as BatchRow[]); setDraftSaved(true); return;
+      const rows = data.rows as BatchRow[];
+      setBatchRows(rows);
+      setAccountId(rows[0]?.account_id ?? "");
+      setDraftSaved(true);
+      return;
     }
     try {
       const saved = localStorage.getItem(`netpos_finance_batch_${selectedProperty}`);
-      setBatchRows(saved ? JSON.parse(saved) as BatchRow[] : createRows());
+      const rows = saved ? JSON.parse(saved) as BatchRow[] : createRows();
+      setBatchRows(rows);
+      setAccountId(rows[0]?.account_id ?? "");
       setDraftSaved(Boolean(saved));
     }
     catch { setBatchRows(createRows()); setDraftSaved(false); }
@@ -197,16 +230,107 @@ export default function FinancePage() {
   async function changeProperty(next: string) {
     if (loading || processing || !(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, next, properties))) return;
     if (propertyId && hasActiveBatchRows && !draftSaved) {
-      unsavedBatches.current.set(propertyId, batchRows);
+      unsavedBatches.current.set(propertyId, batchRows.map((row) => ({ ...row, account_id: accountId })));
     }
     setLoading(true);
     setPropertyId(next);
+    setAccountId("");
+    setAccounts([]);
+    transferId.current = null;
     setEntries([]);
     setInvoices([]);
     setMessage("");
     await restoreDraft(next);
     await loadEntries(next);
   }
+  function changeAccount(next: string) {
+    if (next === accountId) return;
+    if (hasActiveBatchRows && accountId && !window.confirm("Use this account for the current cashbook draft?")) return;
+    if (hasActiveBatchRows) setDraftSaved(false);
+    transferId.current = null;
+    setAccountId(next);
+  }
+
+  async function addAccount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (processing || !propertyId) return;
+    const form = new FormData(event.currentTarget);
+    const kind = form.get("kind") === "petty_cash" ? "petty_cash" : "bank";
+    const name = String(form.get("name") ?? "").trim();
+    const bank = String(form.get("bank") ?? "").trim();
+    const opening = Number(form.get("opening") ?? 0);
+    if (!name || (kind === "bank" && !bank) || !Number.isFinite(opening)) {
+      setError("Enter the account name, bank name if applicable, and a valid opening balance.");
+      return;
+    }
+
+    setProcessing(true);
+    setError("");
+    setMessage("");
+    try {
+      const { data, error: accountError } = await supabase.from("bank_accounts").insert({
+        property_id: propertyId,
+        account_name: name,
+        bank_name: kind === "petty_cash" ? "Cash on hand" : bank,
+        account_kind: kind,
+        currency_code: properties.find((property) => property.id === propertyId)?.currency_code ?? "NAD",
+        opening_balance: opening,
+      }).select("id").single();
+      if (accountError) { setError(accountError.message); return; }
+      if (!accountId) setAccountId(data.id);
+      await loadEntries(propertyId);
+      setMessage("Account added.");
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function postTransfer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (processing || !selectedAccount?.is_active) return;
+    const form = new FormData(event.currentTarget);
+    const destination = accounts.find((account) => account.id === form.get("destination"));
+    const date = String(form.get("date") ?? "");
+    const amount = Number(form.get("amount"));
+    const reference = String(form.get("reference") ?? "").trim();
+    if (!date || !reference || !Number.isFinite(amount) || amount <= 0 || !destination?.is_active ||
+        destination.id === selectedAccount.id || destination.currency_code !== selectedAccount.currency_code) {
+      setError("Choose a different account in the same currency and enter a date, reference and positive amount.");
+      return;
+    }
+    if (!window.confirm(`Post ${money(amount)} from ${selectedAccount.account_name} to ${destination.account_name}?`)) return;
+
+    setProcessing(true);
+    setError("");
+    setMessage("");
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) { setError("Sign in again before posting."); return; }
+      transferId.current ??= crypto.randomUUID();
+      const { error: postingError } = await supabase.from("finance_entries").upsert({
+        id: transferId.current,
+        property_id: propertyId,
+        entry_date: date,
+        entry_type: "transfer",
+        category: "Account Transfer",
+        description: `Transfer from ${selectedAccount.account_name} to ${destination.account_name}`,
+        reference,
+        amount,
+        vat_amount: 0,
+        payment_method: selectedAccount.account_kind === "petty_cash" || destination.account_kind === "petty_cash" ? "cash" : "eft",
+        account_id: selectedAccount.id,
+        destination_account_id: destination.id,
+        created_by: user.id,
+      }, { onConflict: "id", ignoreDuplicates: true });
+      if (postingError) { setError(postingError.message); return; }
+      transferId.current = null;
+      await loadEntries(propertyId);
+      setMessage("Transfer posted to both accounts.");
+    } finally {
+      setProcessing(false);
+    }
+  }
+
   function updateRow(id: string, field: keyof BatchRow, value: string) {
     setBatchRows((rows) => rows.map((row) => {
       if (row.id !== id) return row;
@@ -227,11 +351,12 @@ export default function FinancePage() {
     if (!propertyId) { setError("Select a property before saving the batch."); return; }
     const { data: auth } = await supabase.auth.getUser();
     if (!auth.user) { setError("Your session has expired. Sign in again before saving this batch."); return; }
+    const rows = batchRows.map((row) => ({ ...row, account_id: accountId }));
     const { error: saveError } = await supabase.from("finance_batch_drafts").upsert({
-      property_id: propertyId, rows: batchRows, created_by: auth.user.id, updated_at: new Date().toISOString(),
+      property_id: propertyId, rows, created_by: auth.user.id, updated_at: new Date().toISOString(),
     }, { onConflict: "property_id" });
     if (saveError) {
-      localStorage.setItem(`netpos_finance_batch_${propertyId}`, JSON.stringify(batchRows));
+      localStorage.setItem(`netpos_finance_batch_${propertyId}`, JSON.stringify(rows));
       setError(`Cloud draft unavailable: ${saveError.message}. A recovery copy was saved on this workstation.`); return;
     }
     localStorage.removeItem(`netpos_finance_batch_${propertyId}`);
@@ -246,19 +371,23 @@ export default function FinancePage() {
   }
   async function processBatch() {
     const activeRows = batchRows.filter((row) => row.description.trim() || row.reference.trim() || Number(row.amount) > 0);
+    if (processing) return;
+    if (!selectedAccount?.is_active) { setError("Select an active posting account."); return; }
     if (!propertyId || activeRows.length === 0) { setError("Enter at least one transaction before processing."); return; }
     const invalid = activeRows.find((row) => !row.entry_date || !row.category.trim() || !row.description.trim()
-      || Number(row.amount) <= 0 || Number(row.vat_amount || 0) < 0 || Number(row.vat_amount || 0) > Number(row.amount));
+      || !Number.isFinite(Number(row.amount)) || Number(row.amount) <= 0 || Number(row.vat_amount || 0) < 0 || Number(row.vat_amount || 0) > Number(row.amount));
     if (invalid) { setError("Complete every used row. Amount must be above zero and VAT cannot exceed the amount."); return; }
-    if (!window.confirm(`Process ${activeRows.length} cashbook transaction${activeRows.length === 1 ? "" : "s"}? Posted transactions become part of the live cashbook.`)) return;
+    if (!window.confirm(`Post ${activeRows.length} cashbook transaction(s) to ${selectedAccount.account_name}?`)) return;
     setProcessing(true); setError(""); setMessage("");
     const { data: auth } = await supabase.auth.getUser();
-    const { error: insertError } = await supabase.from("finance_entries").insert(activeRows.map((row) => ({
+    if (!auth.user) { setError("Sign in again before posting."); setProcessing(false); return; }
+    const { error: insertError } = await supabase.from("finance_entries").upsert(activeRows.map((row) => ({
+      id: row.id, account_id: selectedAccount.id,
       property_id: propertyId, entry_date: row.entry_date, entry_type: row.entry_type,
-      category: row.category.trim(), description: row.description.trim(), payment_method: row.payment_method,
+      category: row.category.trim(), description: row.description.trim(), payment_method: selectedAccount.account_kind === "petty_cash" ? "cash" : row.payment_method,
       reference: row.reference.trim() || null, amount: Number(row.amount), vat_amount: Number(row.vat_amount || 0),
-      created_by: auth.user?.id ?? null,
-    })));
+      created_by: auth.user.id,
+    })), { onConflict: "id", ignoreDuplicates: true });
     if (insertError) setError(insertError.message);
     else {
       await supabase.from("finance_batch_drafts").delete().eq("property_id", propertyId);
@@ -269,18 +398,38 @@ export default function FinancePage() {
     }
     setProcessing(false);
   }
-  async function setBankStatus(entry: FinanceEntry, status: FinanceEntry["bank_status"]) {
-    const bankReference = status === "matched" ? window.prompt("Bank statement reference", entry.bank_reference ?? entry.reference ?? "") : null;
-    if (status === "matched" && bankReference === null) return;
-    const { error: updateError } = await supabase.from("finance_entries")
-      .update({ bank_status: status, bank_reference: bankReference || null }).eq("id", entry.id);
-    if (updateError) setError(updateError.message); else await loadEntries(propertyId);
+  async function setBankStatus(line: StatementLine, status: MatchStatus) {
+    const reference = status === "matched" ? window.prompt("Statement or cash-count reference", line.reference ?? line.entry.reference ?? "") : null;
+    if (status === "matched" && !reference?.trim()) return;
+    const fields = line.destination
+      ? { destination_bank_status: status, destination_bank_reference: reference?.trim() || null }
+      : { bank_status: status, bank_reference: reference?.trim() || null };
+    const { data, error: updateError } = await supabase.from("finance_entries")
+      .update(fields).eq("id", line.entry.id).eq("property_id", propertyId).select("id").maybeSingle();
+    if (updateError || !data) setError(updateError?.message ?? "The statement line could not be updated.");
+    else setEntries((current) => current.map((entry) => entry.id === data.id ? { ...entry, ...fields } : entry));
+  }
+
+  function previewAccountStatement(propertyName: string) {
+    if (!selectedAccount) return;
+    const account = escapeHtml(selectedAccount.account_name);
+    const rows = accountStatement.lines.map((line) =>
+      `<tr><td>${displayDate(line.entry.entry_date)}</td><td>${escapeHtml(line.entry.description)}</td><td>${escapeHtml(line.reference ?? line.entry.reference ?? "")}</td><td>${escapeHtml(line.status)}</td><td class="right">${money(line.signedAmount)}</td><td class="right">${money(line.runningBalance)}</td></tr>`
+    ).join("");
+    const body = `<div class="document-header"><div class="property-name">${escapeHtml(propertyName)}</div><div class="document-title"><h1>ACCOUNT STATEMENT</h1><div>${account} · ${displayDate(periodStart)} to ${displayDate(periodEnd)}</div></div></div>
+      <div class="section">${documentRow("Opening book balance", money(accountStatement.openingBalance))}${documentRow("Money in", money(accountStatement.moneyIn))}${documentRow("Money out", money(accountStatement.moneyOut))}${documentRow("Closing book balance", money(accountStatement.closingBalance), true)}</div>
+      <div class="section"><table><thead><tr><th>Date</th><th>Description</th><th>Reference</th><th>Match</th><th>Movement</th><th>Book balance</th></tr></thead><tbody>${rows || '<tr><td colspan="6">No movements for this period.</td></tr>'}</tbody></table></div>`;
+    openPrintPreview({ title: `${propertyName} - ${selectedAccount.account_name} statement`, body, orientation: "landscape" });
   }
 
   function previewFinanceReport() {
     const propertyName = properties.find((property) => property.id === propertyId)?.name ?? "Property";
+    if (activeTab === "account-statement" || activeTab === "reconciliation") {
+      previewAccountStatement(propertyName);
+      return;
+    }
     const reportTitle = activeTab === "vat" ? "VAT REPORT" : activeTab === "payouts" ? "PAYOUTS REPORT"
-      : activeTab === "reconciliation" ? "BANK RECONCILIATION" : activeTab === "income-statement" ? "MANAGEMENT INCOME STATEMENT" : "CASHBOOK REPORT";
+      : activeTab === "income-statement" ? "MANAGEMENT INCOME STATEMENT" : "CASHBOOK REPORT";
     if (activeTab === "income-statement") {
       const expenseRows = statement.expenseGroups.map(([category, amount]) => documentRow(category, money(amount))).join("");
       const body = `<div class="document-header"><div><div class="property-name">${escapeHtml(propertyName)}</div><div>NETPOS HOSPITALITY</div></div><div class="document-title"><h1>${reportTitle}</h1><div>${displayDate(periodStart)} to ${displayDate(periodEnd)}</div></div></div>
@@ -291,7 +440,7 @@ export default function FinancePage() {
       openPrintPreview({ title: `${propertyName} - ${reportTitle}`, body, orientation: "portrait" });
       return;
     }
-    const reportEntries = activeTab === "payouts" ? filtered : periodEntries;
+    const reportEntries = activeTab === "payouts" ? filtered : operatingEntries;
     const rows = reportEntries.map((entry) => `<tr><td>${displayDate(entry.entry_date)}</td><td>${entry.entry_type.toUpperCase()}</td><td>${escapeHtml(entry.description)}<br/><small>${escapeHtml(entry.category)}</small></td><td>${escapeHtml(entry.reference ?? "-")}</td><td>${entry.payment_method.toUpperCase()}</td><td class="right">${money(entry.vat_amount)}</td><td class="right">${entry.entry_type === "income" ? "+" : "-"}${money(entry.amount)}</td></tr>`).join("");
     const body = `<div class="document-header"><div><div class="property-name">${escapeHtml(propertyName)}</div><div>NETPOS HOSPITALITY</div></div><div class="document-title"><h1>${reportTitle}</h1><div>${displayDate(periodStart)} to ${displayDate(periodEnd)}</div></div></div>
       <div class="section"><div class="section-title">Summary</div>${documentRow("Income", money(totals.income))}${documentRow("Expenses & Payouts", money(totals.expenses))}${documentRow("Net Cashbook", money(totals.balance), true)}${documentRow("VAT Payable / (Credit)", money(totals.vatDue), true)}</div>
@@ -325,9 +474,13 @@ export default function FinancePage() {
       <div style={headerControls}><select value={propertyId} onChange={(e) => changeProperty(e.target.value)} style={propertySelect} aria-label="Property" disabled={loading || processing}>
         {!propertyId && <option value="" disabled>Select property</option>}
         {properties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}</select>
+        <label style={dateLabel}>Account<select value={selectedAccount?.id ?? ""} onChange={(event) => changeAccount(event.target.value)} style={propertySelect} disabled={!propertyId || loading || processing}>
+          <option value="" disabled>Select account</option>
+          {accounts.map((account) => <option key={account.id} value={account.id}>{account.account_name}{account.is_active ? "" : " (Inactive)"}</option>)}
+        </select></label>
         <label style={dateLabel}>From<input type="date" value={periodStart} max={periodEnd} onChange={(event) => setPeriodStart(event.target.value)} style={dateInput} /></label>
         <label style={dateLabel}>To<input type="date" value={periodEnd} min={periodStart} onChange={(event) => setPeriodEnd(event.target.value)} style={dateInput} /></label>
-        <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading}>PDF Preview</button></div>
+        <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading || ((activeTab === "account-statement" || activeTab === "reconciliation") && !selectedAccount)}>PDF Preview</button></div>
     </header>
 
     <div style={financeWorkspace}>
@@ -343,19 +496,23 @@ export default function FinancePage() {
       {loading ? <div role="status">Loading finance data…</div> : !propertyId ? (
         <div style={panel}>{error || "Select a property to open Finance."}</div>
       ) : <div style={financePageContent}>
-        <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
+        {activeTab !== "account-statement" && activeTab !== "reconciliation" && <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
           <Metric label="Expenses & Payouts" value={money(totals.expenses)} tone="red" />
           <Metric label="Net Cashbook" value={money(totals.balance)} tone={totals.balance >= 0 ? "blue" : "red"} />
-          <Metric label="VAT Payable" value={money(totals.vatDue)} tone="silver" /></div>
+          <Metric label="VAT Payable" value={money(totals.vatDue)} tone="silver" /></div>}
         {error && <div style={errorBox}>{error}</div>}{message && <div style={successBox}>{message}</div>}
 
         {activeTab === "cashbook" && <>
+      <div style={panel}>
+        {selectedAccount ? <strong>Posting account · {selectedAccount.account_name}</strong> : "Select a bank or Petty Cash account before posting."}
+        {" "}<button type="button" style={secondaryButton} onClick={() => selectFinanceSection("account-statement")}>Accounts &amp; transfers</button>
+      </div>
       <section style={panel}><div style={batchHeader}><div><div style={batchNumberStyle}>BATCH {batchNumber}</div>
         <h2 style={panelTitle}>Cashbook Batch Entry</h2><p style={panelText}>Capture several transactions, save the draft, then process the completed batch.</p></div>
         <div style={batchActions}><button style={secondaryButton} onClick={addBatchRow}>+ Add Row</button>
           <button style={secondaryButton} onClick={saveBatchDraft}>Save Batch</button>
           <button style={clearButton} onClick={clearBatch}>Clear</button>
-          <button style={processButton} onClick={processBatch} disabled={processing}>{processing ? "Processing..." : "Process Batch"}</button></div></div>
+          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active}>{processing ? "Processing..." : "Process Batch"}</button></div></div>
         <div style={batchTableWrap}><table style={{ ...table, minWidth: 1120 }}><thead><tr>
           <th style={rowNumberHead}>#</th><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Reference</th><th style={wideTh}>Description</th>
           <th style={th}>Account / Category</th><th style={th}>Method</th><th style={amountTh}>Amount</th><th style={amountTh}>VAT</th><th style={actionTh}> </th>
@@ -366,7 +523,7 @@ export default function FinancePage() {
           <td style={batchTd}><input value={row.reference} onChange={(e) => updateRow(row.id, "reference", e.target.value)} placeholder="Reference" style={gridInput} /></td>
           <td style={batchTd}><input value={row.description} onChange={(e) => updateRow(row.id, "description", e.target.value)} placeholder="Transaction description" style={gridInput} /></td>
           <td style={batchTd}><input value={row.category} list="finance-account-categories" onChange={(e) => updateRow(row.id, "category", e.target.value)} placeholder="Select account" style={gridInput} /></td>
-          <td style={batchTd}><select value={row.payment_method} onChange={(e) => updateRow(row.id, "payment_method", e.target.value)} style={gridInput}><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option><option value="account">Account</option></select></td>
+          <td style={batchTd}><select value={selectedAccount?.account_kind === "petty_cash" ? "cash" : row.payment_method} disabled={selectedAccount?.account_kind === "petty_cash"} onChange={(e) => updateRow(row.id, "payment_method", e.target.value)} style={gridInput}><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option><option value="account">Account</option></select></td>
           <td style={batchTd}><input type="number" min="0.01" step="0.01" value={row.amount} onChange={(e) => updateRow(row.id, "amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
           <td style={batchTd}><input type="number" min="0" step="0.01" value={row.vat_amount} onChange={(e) => updateRow(row.id, "vat_amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
           <td style={batchTd}><button aria-label={`Remove row ${index + 1}`} onClick={() => removeRow(row.id)} style={removeButton}>×</button></td>
@@ -378,9 +535,9 @@ export default function FinancePage() {
         <div><strong style={saveBarTitle}>{draftSaved ? "Draft saved" : "Cashbook batch not saved"}</strong>
           <span style={saveBarHint}>{draftSaved ? "Saved securely until it is processed." : "Save your work before leaving this page."}</span></div>
         <div style={batchActions}><button style={secondaryButton} onClick={saveBatchDraft}>Save Draft</button>
-          <button style={processButton} onClick={processBatch} disabled={processing}>{processing ? "Processing..." : "Process Batch"}</button></div>
+          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active}>{processing ? "Processing..." : "Process Batch"}</button></div>
       </div>
-      <HistoryPanel title="Posted Cashbook Entries" description="Processed transactions for the selected period." entries={periodEntries} loading={loading} />
+      <HistoryPanel title="Posted Cashbook Entries" description={selectedAccount ? `Posted to ${selectedAccount.account_name} in the selected period.` : "Processed transactions for the selected period."} entries={selectedAccount ? operatingEntries.filter((entry) => entry.account_id === selectedAccount.id) : operatingEntries} loading={loading} />
     </>}
 
         {activeTab === "vat" && <section style={panel}><div style={panelHeading}><div><h2 style={panelTitle}>VAT Summary</h2><p style={panelText}>Based on processed cashbook entries.</p></div></div>
@@ -388,16 +545,75 @@ export default function FinancePage() {
         <Metric label="VAT payable / (credit)" value={money(totals.vatDue)} tone={totals.vatDue >= 0 ? "red" : "green"} /></div>
       <p style={note}>Management summary only. Confirm tax periods and supporting invoices before filing a VAT return.</p></section>}
 
-        {activeTab === "reconciliation" && <div style={reconciliationGrid}>
-          <Metric label="Matched" value={`${reconciliation.matched} entries`} tone="green" />
-          <Metric label="Unmatched" value={`${reconciliation.unmatched} entries`} tone={reconciliation.unmatched > 0 ? "red" : "blue"} />
-          <Metric label="Excluded" value={`${reconciliation.excluded} entries`} tone="silver" />
-          <Metric label="Reconciled" value={`${reconciliation.progress.toFixed(0)}%`} tone="blue" />
-        </div>}
+        {activeTab === "account-statement" && <section style={panel}>
+          <details>
+            <summary style={panelTitle}>Add account</summary>
+            <form onSubmit={addAccount} style={accountForm}>
+              <label style={dateLabel}>Type<select name="kind" style={gridInput}>
+                <option value="bank">Bank</option>
+                {!accounts.some((account) => account.account_kind === "petty_cash") && <option value="petty_cash">Petty Cash</option>}
+              </select></label>
+              <label style={dateLabel}>Account name<input name="name" maxLength={80} required style={gridInput} /></label>
+              <label style={dateLabel}>Bank name<input name="bank" maxLength={80} style={gridInput} /></label>
+              <label style={dateLabel}>Opening book balance<input name="opening" type="number" step="0.01" defaultValue="0" style={gridInput} /></label>
+              <button type="submit" disabled={processing} style={processButton}>Add account</button>
+            </form>
+          </details>
+        </section>}
 
-        {(activeTab === "reconciliation" || activeTab === "payouts") && <HistoryPanel title={activeTab === "reconciliation" ? "Bank Reconciliation" : "Payouts"}
-      description={activeTab === "reconciliation" ? "Review entries and link them to the bank statement." : "Processed cash payouts for this property."}
-      entries={filtered} loading={loading} reconciliation={activeTab === "reconciliation"} onBankStatus={setBankStatus} />}
+        {(activeTab === "account-statement" || activeTab === "reconciliation") && (
+          !selectedAccount ? <section style={panel}>Select an account to view its movements.</section> : <>
+            <div style={summaryGrid}>
+              <Metric label="Opening book balance" value={money(accountStatement.openingBalance)} tone="silver" />
+              <Metric label="Money in" value={money(accountStatement.moneyIn)} tone="green" />
+              <Metric label="Money out" value={money(accountStatement.moneyOut)} tone="blue" />
+              <Metric label="Closing book balance" value={money(accountStatement.closingBalance)} tone="silver" />
+            </div>
+            {activeTab === "account-statement" && selectedAccount.is_active && accounts.some((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code) &&
+            <section style={panel}>
+              <h2 style={panelTitle}>Transfer from {selectedAccount.account_name}</h2>
+              <form onSubmit={postTransfer} style={accountForm} key={selectedAccount.id}>
+                <label style={dateLabel}>To account<select name="destination" defaultValue="" required style={gridInput}>
+                  <option value="" disabled>Select destination</option>
+                  {accounts.filter((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code)
+                    .map((account) => <option key={account.id} value={account.id}>{account.account_name}</option>)}
+                </select></label>
+                <label style={dateLabel}>Date<input name="date" type="date" required defaultValue={today()} style={gridInput} /></label>
+                <label style={dateLabel}>Amount<input name="amount" type="number" min="0.01" step="0.01" required style={gridInput} /></label>
+                <label style={dateLabel}>Reference<input name="reference" maxLength={120} required style={gridInput} /></label>
+                <button type="submit" disabled={processing} style={processButton}>Post transfer</button>
+              </form>
+            </section>}
+            {activeTab === "reconciliation" && <div style={reconciliationGrid}>
+              <Metric label="Matched" value={String(reconciliation.matched)} tone="green" />
+              <Metric label="Unmatched" value={String(reconciliation.unmatched)} tone="blue" />
+              <Metric label="Excluded" value={String(reconciliation.excluded)} tone="silver" />
+              <Metric label="Reconciled" value={`${reconciliation.progress.toFixed(0)}%`} tone="blue" />
+            </div>}
+            <section style={panel}>
+              <div style={panelHeading}><div><h2 style={panelTitle}>{selectedAccount.account_name} movements</h2>
+                <p style={panelText}>{selectedAccount.account_kind === "petty_cash" ? "Compare this ledger with the cash count and vouchers." : "Compare this ledger with the statement supplied by your bank."}</p></div></div>
+              <div style={historyWrap}><table style={table}><thead><tr>
+                <th style={th}>Date</th><th style={th}>Details</th><th style={th}>Reference</th>
+                <th style={amountTh}>Movement</th><th style={amountTh}>Book balance</th><th style={th}>Match status</th>
+              </tr></thead><tbody>
+                {accountStatement.lines.length === 0 && <tr><td style={emptyCell} colSpan={6}>No account movements for this period.</td></tr>}
+                {accountStatement.lines.map((line) => <tr key={line.entry.id}>
+                  <td style={td}>{displayDate(line.entry.entry_date)}</td><td style={td}>{line.entry.description}</td>
+                  <td style={td}>{line.reference ?? line.entry.reference ?? "—"}</td>
+                  <td style={amountTd}>{money(line.signedAmount)}</td><td style={amountTd}>{money(line.runningBalance)}</td>
+                  <td style={td}>{activeTab === "reconciliation" ? (
+                    <select aria-label={`Match status for ${line.entry.description}`} value={line.status} onChange={(event) => void setBankStatus(line, event.target.value as MatchStatus)} style={miniSelect}>
+                      <option value="unmatched">Unmatched</option><option value="matched">Matched</option><option value="excluded">Excluded</option>
+                    </select>
+                  ) : line.status}</td>
+                </tr>)}
+              </tbody></table></div>
+            </section>
+          </>
+        )}
+
+        {activeTab === "payouts" && <HistoryPanel title="Payouts" description="Processed cash payouts for this property." entries={filtered} loading={loading} />}
 
         {activeTab === "income-statement" && <section style={panel}>
           <div style={statementHeader}><div><h2 style={panelTitle}>Management Income Statement</h2>
@@ -426,14 +642,13 @@ function StatementRow({ label, detail, value, total = false }:{ label:string; de
   return <div style={{ ...statementRow, ...(total ? statementTotalRow : {}) }}><div><strong>{label}</strong>{detail && <div style={muted}>{detail}</div>}</div><strong>{money(value)}</strong></div>;
 }
 
-function HistoryPanel({ title, description, entries, loading, reconciliation = false, onBankStatus }:{ title:string; description:string; entries:FinanceEntry[]; loading:boolean; reconciliation?:boolean; onBankStatus?:(entry:FinanceEntry,status:FinanceEntry["bank_status"])=>void }) {
+function HistoryPanel({ title, description, entries, loading }:{ title:string; description:string; entries:FinanceEntry[]; loading:boolean }) {
   return <section style={{ ...panel, marginTop: 12 }}><div style={panelHeading}><div><h2 style={panelTitle}>{title}</h2><p style={panelText}>{description}</p></div><span style={countBadge}>{entries.length} entries</span></div>
-    <div style={historyWrap}><table style={table}><thead><tr><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Description</th><th style={th}>Method</th><th style={th}>Reference</th><th style={th}>VAT</th><th style={amountTh}>Amount</th>{reconciliation && <th style={th}>Bank status</th>}</tr></thead>
+    <div style={historyWrap}><table style={table}><thead><tr><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Description</th><th style={th}>Method</th><th style={th}>Reference</th><th style={th}>VAT</th><th style={amountTh}>Amount</th></tr></thead>
       <tbody>{loading ? <tr><td colSpan={8} style={emptyCell}>Loading finance entries...</td></tr> : entries.length === 0 ? <tr><td colSpan={8} style={emptyCell}>No processed entries for this property.</td></tr> : entries.map((entry) => <tr key={entry.id}>
         <td style={td}>{displayDate(entry.entry_date)}</td><td style={td}><span style={typeBadge(entry.entry_type)}>{entry.entry_type}</span></td>
         <td style={td}><strong>{entry.description}</strong><div style={muted}>{entry.category}</div></td><td style={td}>{entry.payment_method.toUpperCase()}</td>
         <td style={td}>{entry.reference || "—"}</td><td style={td}>{money(entry.vat_amount)}</td><td style={{ ...td, textAlign:"right", fontWeight:800, color:entry.entry_type === "income" ? "#0D5598" : "#0D5598" }}>{entry.entry_type === "income" ? "+" : "−"}{money(entry.amount)}</td>
-        {reconciliation && <td style={td}><select value={entry.bank_status} onChange={(e) => onBankStatus?.(entry, e.target.value as FinanceEntry["bank_status"])} style={miniSelect}><option value="unmatched">Unmatched</option><option value="matched">Matched</option><option value="excluded">Excluded</option></select>{entry.bank_reference && <div style={muted}>{entry.bank_reference}</div>}</td>}
       </tr>)}</tbody></table></div></section>;
 }
 function Metric({label,value,tone}:{label:string;value:string;tone:"green"|"red"|"blue"|"silver"}) { const colors={green:["#EAF4FF","#0D5598"],red:["#EAF4FF","#0D5598"],blue:["#EAF3FF","#175CD3"],silver:["#F1F4F7","#344054"]}; return <div style={{...metricCard,background:colors[tone][0]}}><span style={metricLabel}>{label}</span><strong style={{...metricValue,color:colors[tone][1]}}>{value}</strong></div>; }
@@ -441,7 +656,7 @@ function money(value:number) { return new Intl.NumberFormat("en-NA",{style:"curr
 function today() { return new Date().toISOString().slice(0,10); }
 function monthStart() { const date = new Date(); return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2,"0")}-01`; }
 function displayDate(value:string) { return new Date(`${value}T00:00:00`).toLocaleDateString("en-NA",{day:"2-digit",month:"short",year:"numeric"}); }
-function typeBadge(type:EntryType):CSSProperties { return {...badge,background:type === "income" ? "#EAF4FF" : type === "payout" ? "#EEF6FF" : "#EAF4FF",color:type === "income" ? "#0D5598" : type === "payout" ? "#0D5598" : "#0D5598"}; }
+function typeBadge(type:FinanceEntry["entry_type"]):CSSProperties { return {...badge,background:type === "income" ? "#EAF4FF" : type === "payout" ? "#EEF6FF" : "#EAF4FF",color:type === "income" ? "#0D5598" : type === "payout" ? "#0D5598" : "#0D5598"}; }
 function documentRow(label:string,value:string,large=false) { return `<div class="row${large ? " large" : ""}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`; }
 function escapeHtml(value:string) { return value.replace(/[&<>"']/g,(character)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"})[character] ?? character); }
 function csvCell(value:string) { return `"${value.replaceAll('"','""')}"`; }
@@ -449,6 +664,8 @@ function csvCell(value:string) { return `"${value.replaceAll('"','""')}"`; }
 const page:CSSProperties={minHeight:"calc(100vh - 116px)",background:"linear-gradient(135deg,#EEF5FB 0%,#FFFFFF 45%,#EDF6FF 100%)",padding:"18px",fontFamily:'Inter, "Segoe UI", Arial, sans-serif',color:"#15263A"};
 const shell:CSSProperties={maxWidth:1580,margin:"0 auto"}; const header:CSSProperties={display:"flex",justifyContent:"space-between",gap:20,alignItems:"flex-end",marginBottom:14,flexWrap:"wrap"};
 const eyebrow:CSSProperties={fontSize:10,fontWeight:900,letterSpacing:1.5,color:"#276C91",marginBottom:4}; const title:CSSProperties={fontSize:26,margin:0,color:"#132B42"}; const subtitle:CSSProperties={margin:"4px 0 0",color:"#667085",fontSize:13};
+const accountForm: CSSProperties = { display: "flex", alignItems: "end", gap: 12, flexWrap: "wrap", padding: "12px 14px" };
+const amountTd: CSSProperties = { padding: "8px 10px", textAlign: "right", whiteSpace: "nowrap" };
 const propertySelect:CSSProperties={height:40,minWidth:250,border:"1px solid #B8C7D5",borderRadius:9,padding:"0 12px",background:"white",fontWeight:800,color:"#21384D"};
 const headerControls:CSSProperties={display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}; const previewButton:CSSProperties={height:40,border:"1px solid #16729B",borderRadius:9,padding:"0 14px",background:"#EAF5FA",color:"#155B7A",fontWeight:850,cursor:"pointer"};
 const summaryGrid:CSSProperties={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:12}; const metricCard:CSSProperties={padding:"11px 14px",border:"1px solid rgba(70,94,117,.13)",borderRadius:11,display:"flex",flexDirection:"column",gap:4}; const metricLabel:CSSProperties={fontSize:10,fontWeight:800,textTransform:"uppercase",letterSpacing:.6,color:"#667085"}; const metricValue:CSSProperties={fontSize:19};
