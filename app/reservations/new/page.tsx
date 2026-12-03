@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -122,6 +123,7 @@ function findDuplicateGuest(
 }
 
 export default function NewReservationPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const prefillPropertyId = useRef("");
@@ -1039,9 +1041,9 @@ export default function NewReservationPage() {
             <Field label="Property">
               <select
                 value={propertyId}
-                onChange={(event) => {
+                onChange={async (event) => {
                   const nextId = event.target.value;
-                  if (!confirmWorkspaceProperty(propertyId, nextId, properties)) return;
+                  if (!(await confirmWorkspaceProperty(propertyId, nextId, properties))) return;
                   prefillRoomTypeId.current = "";
                   prefillRoomId.current = "";
 

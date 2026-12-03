@@ -10,7 +10,8 @@ import {
 
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 // =========================================================
 // TYPES
@@ -96,6 +97,7 @@ type Room = {
 // =========================================================
 
 export default function FrontDeskPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -353,7 +355,7 @@ export default function FrontDeskPage() {
   async function changeProperty(
     value: string
   ) {
-    if (!confirmWorkspaceProperty(propertyId, value, properties)) return;
+    if (!(await confirmWorkspaceProperty(propertyId, value, properties))) return;
 
     setPropertyId(value);
     setMessage("");

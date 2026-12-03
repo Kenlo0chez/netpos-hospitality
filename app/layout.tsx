@@ -2,6 +2,7 @@
   Metadata,
 } from "next";
 import "./globals.css";
+import { PropertySwitchProvider } from "@/src/components/PropertySwitchDialog";
 import NetposAccessGuard from "@/src/components/NetposAccessGuard";
 
 export const metadata: Metadata = {
@@ -19,7 +20,7 @@ export default function RootLayout({
     <html lang="en">
       <body>
         <NetposAccessGuard>
-          {children}
+          <PropertySwitchProvider>{children}</PropertySwitchProvider>
         </NetposAccessGuard>
       </body>
     </html>

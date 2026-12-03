@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, rememberWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -68,6 +69,7 @@ type DateSelection = {
 };
 
 export default function ReservationsPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -292,12 +294,12 @@ export default function ReservationsPage() {
     });
   }
 
-  function openReservationWizard(
+  async function openReservationWizard(
     selection: DateSelection,
     departureDate: string
   ) {
     if (selection.propertyId !== propertyId) {
-      if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, selection.propertyId, properties)) return;
+      if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, selection.propertyId, properties))) return;
       setPropertyId(selection.propertyId);
     }
     rememberWorkspaceProperty(selection.propertyId);
@@ -553,9 +555,9 @@ export default function ReservationsPage() {
 
           <select
             value={propertyId}
-            onChange={(event) => {
+            onChange={async (event) => {
               const nextId = event.target.value;
-              if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId || ALL_PROPERTIES_ID, properties)) return;
+              if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId || ALL_PROPERTIES_ID, properties))) return;
               setPropertyId(nextId);
               setDateSelection(null);
             }}

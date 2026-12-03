@@ -3,10 +3,10 @@
 import { useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 import {
   ALL_PROPERTIES_ID,
   canViewAllProperties,
-  confirmWorkspaceProperty,
   getWorkspaceProperty,
   rememberWorkspaceProperty,
   scopeProperties,
@@ -63,6 +63,7 @@ type RoomRate = {
 type Tab = "property" | "types" | "rooms" | "rates";
 
 export default function SetupPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const router = useRouter();
 
   const [tab, setTab] = useState<Tab>("property");
@@ -256,8 +257,8 @@ export default function SetupPage() {
     clearPropertyForm();
   }
 
-  function changeProperty(nextId: string) {
-    if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId, properties)) return;
+  async function changeProperty(nextId: string) {
+    if (!(await confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId, properties))) return;
 
     setPropertyId(nextId);
     setMessage("");

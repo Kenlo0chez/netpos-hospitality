@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/src/lib/supabase";
-import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
+import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
+import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -26,6 +27,7 @@ type Property = {
 };
 
 export default function PropertiesPage() {
+  const confirmWorkspaceProperty = useConfirmWorkspaceProperty();
   const [properties, setProperties] =
     useState<Property[]>([]);
 
@@ -227,10 +229,10 @@ export default function PropertiesPage() {
     );
   }
 
-  function changeProperty(
+  async function changeProperty(
     id: string
   ) {
-    if (!confirmWorkspaceProperty(selectedId || ALL_PROPERTIES_ID, id, properties)) return;
+    if (!(await confirmWorkspaceProperty(selectedId || ALL_PROPERTIES_ID, id, properties))) return;
 
     setSelectedId(id);
     setMessage("");

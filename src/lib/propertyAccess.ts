@@ -61,17 +61,3 @@ export function rememberWorkspaceProperty(propertyId: string): void {
     // The current page can still change properties without persistent storage.
   }
 }
-
-export function confirmWorkspaceProperty(
-  currentId: string,
-  nextId: string,
-  properties: WorkspaceProperty[]
-): boolean {
-  if (nextId === currentId) return false;
-  const name = nextId === ALL_PROPERTIES_ID && canViewAllProperties()
-    ? "All Properties"
-    : properties.find((property) => property.id === nextId)?.name;
-  if (!name || !window.confirm(`Switch to ${name}?`)) return false;
-  rememberWorkspaceProperty(nextId);
-  return true;
-}
