@@ -3,7 +3,14 @@
 import { useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
-import { canViewAllProperties, scopeProperties } from "@/src/lib/propertyAccess";
+import {
+  ALL_PROPERTIES_ID,
+  canViewAllProperties,
+  confirmWorkspaceProperty,
+  getWorkspaceProperty,
+  rememberWorkspaceProperty,
+  scopeProperties,
+} from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -130,7 +137,8 @@ export default function SetupPage() {
     const rows = scopeProperties((data as Property[]) ?? []);
     setProperties(rows);
 
-    const property = rows.find((row) => row.id === preferredId) ?? rows[0];
+    const workspaceId = preferredId ?? getWorkspaceProperty(rows);
+    const property = rows.find((row) => row.id === workspaceId);
     if (property) {
       setPropertyId(property.id);
       populatePropertyForm(property);
@@ -238,6 +246,7 @@ export default function SetupPage() {
     setMessage("");
     setErrorMessage("");
     setIsCreatingProperty(true);
+    rememberWorkspaceProperty(propertyId);
     setPropertyId("");
     setTab("property");
     setRoomTypes([]);
@@ -247,18 +256,23 @@ export default function SetupPage() {
     clearPropertyForm();
   }
 
-  async function cancelNewProperty() {
+  function changeProperty(nextId: string) {
+    if (!confirmWorkspaceProperty(propertyId || ALL_PROPERTIES_ID, nextId, properties)) return;
+
+    setPropertyId(nextId);
+    setMessage("");
+    setErrorMessage("");
+  }
+
+  function cancelNewProperty() {
     setIsCreatingProperty(false);
     setMessage("");
     setErrorMessage("");
 
-    if (properties[0]) {
-      setPropertyId(properties[0].id);
-      populatePropertyForm(properties[0]);
-      await loadPropertyWorkspace(properties[0].id);
-    } else {
-      clearPropertyForm();
-    }
+    const previous = properties.find((property) => property.id === getWorkspaceProperty(properties));
+    setPropertyId(previous?.id ?? "");
+    if (previous) populatePropertyForm(previous);
+    else clearPropertyForm();
   }
 
   async function saveProperty(event: FormEvent) {
@@ -309,7 +323,8 @@ export default function SetupPage() {
 
       setIsCreatingProperty(false);
       setMessage("Property / guest house created successfully.");
-      await initialise(data.id as string);
+      rememberWorkspaceProperty(data.id);
+      await initialise(data.id);
       return;
     }
 
@@ -369,8 +384,9 @@ export default function SetupPage() {
       const remaining = properties.filter((row) => row.id !== property.id);
       setProperties(remaining);
       if (property.id === propertyId) {
-        setPropertyId(remaining[0]?.id ?? "");
-        if (remaining.length === 0) clearPropertyForm();
+        setPropertyId("");
+        setTab("property");
+        clearPropertyForm();
       }
       setMessage(`${property.name} was archived.`);
     } catch (error) {
@@ -609,15 +625,15 @@ export default function SetupPage() {
         <div style={headingActions}>
           <select
             value={propertyId}
-            onChange={(event) => {
-              setIsCreatingProperty(false);
-              setPropertyId(event.target.value);
-            }}
+            onChange={(event) => changeProperty(event.target.value)}
             style={propertySelect}
             disabled={saving || isCreatingProperty || properties.length === 0}
           >
             {properties.length === 0 && <option value="">No properties configured</option>}
             {isCreatingProperty && <option value="">New property / guest house</option>}
+            {!propertyId && !isCreatingProperty && properties.length > 0 && (
+              <option value="" disabled>Select property</option>
+            )}
             {properties.map((property) => (
               <option key={property.id} value={property.id}>
                 {property.name}
@@ -694,7 +710,7 @@ export default function SetupPage() {
                     style={property.id === propertyId ? primaryButton : secondaryButton}
                     aria-pressed={property.id === propertyId}
                     disabled={saving || isCreatingProperty}
-                    onClick={() => setPropertyId(property.id)}
+                    onClick={() => changeProperty(property.id)}
                   >
                     {property.name}
                   </button>
@@ -1108,7 +1124,11 @@ export default function SetupPage() {
         <span>Setup changes apply to the selected property.</span>
         <button
           type="button"
-          onClick={() => router.push("/reservations")}
+          onClick={() => {
+            rememberWorkspaceProperty(propertyId);
+            router.push("/reservations");
+          }}
+          disabled={saving || !propertyId}
           style={finishButton}
         >
           Finish

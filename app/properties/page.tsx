@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/src/lib/supabase";
+import { ALL_PROPERTIES_ID, confirmWorkspaceProperty, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 
 type Property = {
   id: string;
@@ -134,6 +135,7 @@ export default function PropertiesPage() {
           payment_reference_instruction,
           invoice_terms
         `)
+        .eq("is_active", true)
         .order("name");
 
     setLoading(false);
@@ -143,20 +145,13 @@ export default function PropertiesPage() {
       return;
     }
 
-    const rows =
-      (data as Property[]) ?? [];
+    const rows = scopeProperties((data as Property[]) ?? []);
+    const workspaceId = getWorkspaceProperty(rows);
+    const selected = rows.find((property) => property.id === workspaceId);
 
     setProperties(rows);
-
-    if (rows.length > 0) {
-      setSelectedId(
-        rows[0].id
-      );
-
-      loadPropertyIntoForm(
-        rows[0]
-      );
-    }
+    setSelectedId(selected?.id ?? "");
+    if (selected) loadPropertyIntoForm(selected);
   }
 
   function loadPropertyIntoForm(
@@ -235,6 +230,8 @@ export default function PropertiesPage() {
   function changeProperty(
     id: string
   ) {
+    if (!confirmWorkspaceProperty(selectedId || ALL_PROPERTIES_ID, id, properties)) return;
+
     setSelectedId(id);
     setMessage("");
 
@@ -395,7 +392,9 @@ export default function PropertiesPage() {
               )
             }
             style={inputStyle}
+            disabled={saving || properties.length === 0}
           >
+            {!selectedId && <option value="" disabled>Select property</option>}
             {properties.map(
               (property) => (
                 <option
@@ -420,7 +419,7 @@ export default function PropertiesPage() {
         </div>
       )}
 
-      <form
+      {selectedId && <form
         onSubmit={saveProperty}
       >
         <div style={pageGrid}>
@@ -791,7 +790,7 @@ export default function PropertiesPage() {
           </button>
         </div>
 
-      </form>
+      </form>}
     </main>
   );
 }
