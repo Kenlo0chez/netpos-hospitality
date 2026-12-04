@@ -42,6 +42,7 @@ type Room = {
 
 type RatePlan = {
   id: string;
+  code: string;
   name: string;
   start_date: string | null;
   end_date: string | null;
@@ -149,6 +150,7 @@ export default function NewReservationPage() {
 
   const [calendarRoomLocked, setCalendarRoomLocked] = useState(false);
 
+  const [withBreakfast, setWithBreakfast] = useState(false);
   const [adults, setAdults] = useState(1);
   const [children, setChildren] = useState(0);
 
@@ -310,6 +312,7 @@ export default function NewReservationPage() {
       return;
     }
 
+    setWithBreakfast(false);
     loadRoomTypes();
   }, [propertyId]);
 
@@ -322,6 +325,7 @@ export default function NewReservationPage() {
         base_rate
       `)
       .eq("property_id", propertyId)
+      .eq("is_active", true)
       .order("name");
 
     if (error) {
@@ -417,6 +421,7 @@ export default function NewReservationPage() {
 
         rate_plans!inner (
           id,
+          code,
           name,
           start_date,
           end_date,
@@ -443,6 +448,11 @@ export default function NewReservationPage() {
 
     setRoomRates((data as unknown as RoomRate[]) ?? []);
   }
+
+  const breakfastAvailable = roomRates.some((rate) => rate.rate_plans?.code === "WITH_BREAKFAST");
+  const eligibleRates = useMemo(() => roomRates.filter((rate) =>
+    (rate.rate_plans?.code === "WITH_BREAKFAST") === (breakfastAvailable && withBreakfast)
+  ), [roomRates, breakfastAvailable, withBreakfast]);
 
   const nights = useMemo(() => {
     if (!arrivalDate || !departureDate) {
@@ -487,7 +497,7 @@ export default function NewReservationPage() {
 
       const dateString = formatDateForDatabase(nightDate);
 
-      const applicableRates = roomRates
+      const applicableRates = eligibleRates
         .filter((roomRate) =>
           rateAppliesOnDate(
             roomRate,
@@ -509,8 +519,8 @@ export default function NewReservationPage() {
           date: dateString,
           rate: calculateOccupancyRate(
             selectedRate,
-            adults,
-            children
+            breakfastAvailable ? adults + children : adults,
+            breakfastAvailable ? 0 : children
           ),
           planName:
             selectedRate.rate_plans?.name ?? "Room Rate",
@@ -536,7 +546,8 @@ export default function NewReservationPage() {
     departureDate,
     nights,
     roomTypeId,
-    roomRates,
+    eligibleRates,
+    breakfastAvailable,
     roomTypes,
     adults,
     children,
@@ -677,6 +688,11 @@ export default function NewReservationPage() {
   }
 
   async function nextStep() {
+    if (step === 2 && breakfastAvailable && adults + children > 2) {
+      alert("This room rate supports up to two guests.");
+      return;
+    }
+
     if (step === 1) {
       if (!propertyId) {
         alert("Please select a property.");
@@ -836,6 +852,12 @@ export default function NewReservationPage() {
   }
 
   async function saveReservation() {
+    if (breakfastAvailable && adults + children > 2) {
+      alert("This room rate supports up to two guests.");
+      setStep(2);
+      return;
+    }
+
     if (saving) {
       return;
     }
@@ -955,7 +977,7 @@ export default function NewReservationPage() {
     }
 
     return (
-      roomRates
+      eligibleRates
         .filter((roomRate) =>
           rateAppliesOnDate(
             roomRate,
@@ -1372,6 +1394,17 @@ export default function NewReservationPage() {
               </select>
             </Field>
           </div>
+
+          {breakfastAvailable && (
+            <div style={{ ...twoColumns, marginTop: 9 }}>
+              <Field label="Meal option">
+                <select value={withBreakfast ? "breakfast" : "room"} onChange={(event) => setWithBreakfast(event.target.value === "breakfast")} style={inputStyle}>
+                  <option value="room">Room Only</option>
+                  <option value="breakfast">With Breakfast</option>
+                </select>
+              </Field>
+            </div>
+          )}
 
           {roomId && (
             <div style={{ marginTop: 8 }}>

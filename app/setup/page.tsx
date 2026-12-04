@@ -41,6 +41,7 @@ type Room = {
 
 type RatePlan = {
   id: string;
+  code: string;
   property_id: string;
   name: string;
   is_active: boolean;
@@ -178,7 +179,7 @@ export default function SetupPage() {
         .order("room_number"),
       supabase
         .from("rate_plans")
-        .select("id,property_id,name,is_active")
+        .select("id,property_id,name,code,is_active")
         .eq("property_id", id)
         .eq("is_active", true)
         .order("name"),
@@ -208,7 +209,10 @@ export default function SetupPage() {
 
   async function ensureStandardRatePlan() {
     if (!propertyId) throw new Error("Select a property first.");
-    if (ratePlans[0]) return ratePlans[0].id;
+    const standard = ratePlans.find((plan) => plan.code === "STANDARD");
+    if (standard) return standard.id;
+    const existing = ratePlans.find((plan) => plan.code !== "WITH_BREAKFAST");
+    if (existing) return existing.id;
 
     const { data, error } = await supabase
       .from("rate_plans")
@@ -992,10 +996,11 @@ export default function SetupPage() {
             ) : (
               roomRates.map((rate) => {
                 const typeName = roomTypes.find((type) => type.id === rate.room_type_id)?.name;
-                const rateName = typeName ? `${typeName} rate` : "rate";
+                const planName = ratePlans.find((plan) => plan.id === rate.rate_plan_id)?.name;
+                const rateName = [typeName, planName, "rate"].filter(Boolean).join(" ");
                 return (
                   <div key={rate.id} style={rateRow}>
-                    <strong>{typeName ?? "Room Type"}</strong>
+                    <strong>{typeName ?? "Room Type"}{planName && <div style={smallText}>{planName}</div>}</strong>
                     <span>
                       Single N$
                       {Number(

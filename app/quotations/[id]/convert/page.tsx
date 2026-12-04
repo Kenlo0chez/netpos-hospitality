@@ -19,6 +19,7 @@ type Quotation = {
   guest_id: string;
   company_id: string | null;
   room_type_id: string;
+  rate_plan_id: string | null;
   room_id: string | null;
   arrival_date: string;
   departure_date: string;
@@ -158,6 +159,7 @@ export default function ConvertQuotationPage() {
           guest_id,
           company_id,
           room_type_id,
+          rate_plan_id,
           room_id,
           arrival_date,
           departure_date,
@@ -220,7 +222,7 @@ export default function ConvertQuotationPage() {
       ] = await Promise.all([
         supabase
           .from("properties")
-          .select("id,name")
+          .select("id,name,code")
           .eq(
             "id",
             loadedQuote.property_id
@@ -314,9 +316,21 @@ export default function ConvertQuotationPage() {
         roomTypeResult.data as RoomType | null
       );
 
-      const loadedRooms =
-        (roomResult.data ?? []) as Room[];
-
+      let loadedRooms = (roomResult.data ?? []) as Room[];
+      if (loadedRooms.length === 0 && propertyResult.data?.code === "1003" &&
+          ["SINGLE", "DOUBLE"].includes(roomTypeResult.data?.name ?? "")) {
+        const { data: standard, error: standardError } = await supabase.from("room_types")
+          .select("id").eq("property_id", loadedQuote.property_id).eq("name", "STANDARD").maybeSingle();
+        if (standardError) throw new Error(standardError.message);
+        if (standard) {
+          const { data, error } = await supabase.from("rooms")
+            .select("id,room_number,room_name,room_type_id,operational_status,housekeeping_status")
+            .eq("property_id", loadedQuote.property_id).eq("room_type_id", standard.id)
+            .eq("operational_status", "active").order("room_number");
+          if (error) throw new Error(error.message);
+          loadedRooms = (data ?? []) as Room[];
+        }
+      }
       setRooms(loadedRooms);
 
       if (loadedQuote.company_id) {
@@ -610,10 +624,12 @@ export default function ConvertQuotationPage() {
             reservationData.id,
 
           room_type_id:
-            quotation.room_type_id,
+            rooms.find((room) => room.id === roomId)?.room_type_id ?? quotation.room_type_id,
 
           room_id:
             roomId,
+
+          rate_plan_id: quotation.rate_plan_id,
 
           adults:
             quotation.adults,
