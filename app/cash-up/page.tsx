@@ -252,7 +252,7 @@ export default function XReportPage() {
           selectedPropertyId
         )
         .eq("status", "closed")
-        .order("business_date", {
+        .order("closed_at", {
           ascending: false,
         })
         .limit(60);
@@ -289,45 +289,6 @@ export default function XReportPage() {
     selectedPropertyId: string
   ) {
     const {
-      data: previousRows,
-      error: previousError,
-    } = await supabase
-      .from("trading_days")
-      .select(`
-        id,
-        property_id,
-        business_date,
-        status,
-        closed_at
-      `)
-      .eq(
-        "property_id",
-        selectedPropertyId
-      )
-      .order("business_date", {
-        ascending: false,
-      })
-      .limit(1);
-
-    if (previousError) {
-      throw new Error(
-        previousError.message
-      );
-    }
-
-    const previous =
-      ((previousRows as TradingDay[]) ??
-        [])[0] ?? null;
-
-    const nextBusinessDate =
-      previous
-        ? addDays(
-            previous.business_date,
-            1
-          )
-        : getTodayString();
-
-    const {
       data,
       error,
     } = await supabase
@@ -335,8 +296,6 @@ export default function XReportPage() {
       .insert({
         property_id:
           selectedPropertyId,
-        business_date:
-          nextBusinessDate,
         status: "open",
       })
       .select(`
@@ -1005,7 +964,7 @@ export default function XReportPage() {
       window.confirm(
         `End business day ${formatDate(
           currentDay.business_date
-        )}?\n\nThis X Report will move to History and a fresh trading day will begin immediately.`
+        )}?\n\nThis X Report will move to History. The new session will use today's Namibia date.`
       );
 
     if (!confirmed) {
@@ -1035,7 +994,7 @@ export default function XReportPage() {
       setMessage(
         `End of Day completed. ${formatDate(
           currentDay.business_date
-        )} moved to History.`
+        )} moved to History. The new session is dated ${formatDate((nextDay as TradingDay).business_date)}.`
       );
 
       setCurrentDay(
@@ -1472,9 +1431,8 @@ export default function XReportPage() {
                       </strong>
 
                       <small>
-                        {formatYear(
-                          day.business_date
-                        )}
+                        {formatYear(day.business_date)}
+                        {day.closed_at && ` · Closed ${formatDateTime(day.closed_at)}`}
                       </small>
                     </span>
 
@@ -1656,54 +1614,6 @@ function TransactionBadge({
 // =========================================================
 // HELPERS
 // =========================================================
-
-function getTodayString() {
-  const date =
-    new Date();
-
-  const year =
-    date.getFullYear();
-
-  const month =
-    String(
-      date.getMonth() + 1
-    ).padStart(2, "0");
-
-  const day =
-    String(
-      date.getDate()
-    ).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
-}
-
-function addDays(
-  value: string,
-  numberOfDays: number
-) {
-  const date =
-    parseDate(value);
-
-  date.setUTCDate(
-    date.getUTCDate() +
-      numberOfDays
-  );
-
-  const year =
-    date.getUTCFullYear();
-
-  const month =
-    String(
-      date.getUTCMonth() + 1
-    ).padStart(2, "0");
-
-  const day =
-    String(
-      date.getUTCDate()
-    ).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
-}
 
 function parseDate(value: string) {
   const [

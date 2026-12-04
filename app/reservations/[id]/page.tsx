@@ -942,44 +942,6 @@ export default function ReservationDetailsPage() {
     }
 
     const {
-      data: previousDays,
-      error: previousDayError,
-    } = await supabase
-      .from("trading_days")
-      .select(
-        "business_date"
-      )
-      .eq(
-        "property_id",
-        propertyId
-      )
-      .order(
-        "business_date",
-        {
-          ascending: false,
-        }
-      )
-      .limit(1);
-
-    if (previousDayError) {
-      throw new Error(
-        previousDayError.message
-      );
-    }
-
-    const previousBusinessDate =
-      previousDays?.[0]
-        ?.business_date;
-
-    const nextBusinessDate =
-      previousBusinessDate
-        ? addDays(
-            previousBusinessDate,
-            1
-          )
-        : todayString();
-
-    const {
       data: created,
       error: createError,
     } = await supabase
@@ -987,9 +949,6 @@ export default function ReservationDetailsPage() {
       .insert({
         property_id:
           propertyId,
-
-        business_date:
-          nextBusinessDate,
 
         status:
           "open",
@@ -4307,40 +4266,6 @@ function formatDateTime(
   ).format(
     new Date(value)
   );
-}
-
-function addDays(
-  value: string,
-  numberOfDays: number
-) {
-  const date =
-    parseDate(value);
-
-  date.setUTCDate(
-    date.getUTCDate() +
-      numberOfDays
-  );
-
-  const year =
-    date.getUTCFullYear();
-
-  const month =
-    String(
-      date.getUTCMonth() + 1
-    ).padStart(
-      2,
-      "0"
-    );
-
-  const day =
-    String(
-      date.getUTCDate()
-    ).padStart(
-      2,
-      "0"
-    );
-
-  return `${year}-${month}-${day}`;
 }
 
 function todayString() {
