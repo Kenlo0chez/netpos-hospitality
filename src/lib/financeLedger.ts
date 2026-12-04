@@ -2,10 +2,11 @@ export type Account = {
   id: string;
   account_name: string;
   bank_name: string;
-  account_kind: "bank" | "petty_cash";
+  account_kind: "bank" | "petty_cash" | "cash_on_hand";
   currency_code: string;
   opening_balance: number | string;
   is_active: boolean;
+  created_at: string;
 };
 
 export type PostingType = "income" | "expense" | "payout";
@@ -29,6 +30,7 @@ export type FinanceEntry = {
   destination_account_id: string | null;
   destination_bank_status: MatchStatus;
   destination_bank_reference: string | null;
+  guestCash?: boolean;
 };
 
 export function buildAccountStatement(

@@ -7,7 +7,7 @@ import { scopeProperties, ALL_PROPERTIES_ID, getWorkspaceProperty } from "@/src/
 import { openPrintPreview } from "@/src/lib/printPreview";
 import { buildAccountStatement, type Account, type FinanceEntry, type MatchStatus, type PostingType, type StatementLine } from "@/src/lib/financeLedger";
 
-type Tab = "cashbook" | "account-statement" | "reconciliation" | "vat" | "payouts" | "income-statement";
+type Tab = "cashbook" | "bank-cash" | "cash-overview" | "account-statement" | "reconciliation" | "vat" | "payouts" | "income-statement";
 type EntryType = PostingType;
 type Property = { id: string; name: string; vat_rate: number; currency_code: string };
 type BatchRow = {
@@ -22,6 +22,8 @@ type Invoice = {
 
 const tabs: { id: Tab; label: string; hint: string }[] = [
   { id: "cashbook", label: "Cashbook", hint: "Batch processing" },
+  { id: "cash-overview", label: "Cash Overview", hint: "All account balances" },
+  { id: "bank-cash", label: "Bank Cash", hint: "Record a cash deposit" },
   { id: "account-statement", label: "Account Statement", hint: "Bank, petty cash and transfers" },
   { id: "reconciliation", label: "Bank Reconciliation", hint: "Match bank activity" },
   { id: "vat", label: "VAT Report", hint: "VAT collected and paid" },
@@ -109,14 +111,54 @@ export default function FinancePage() {
         .eq("property_id", selectedProperty).neq("status", "void").neq("status", "draft")
         .order("invoice_date", { ascending: false }),
       supabase.from("bank_accounts")
-        .select("id,account_name,bank_name,account_kind,currency_code,opening_balance,is_active")
+        .select("id,account_name,bank_name,account_kind,currency_code,opening_balance,is_active,created_at")
         .eq("property_id", selectedProperty)
         .order("account_kind").order("account_name"),
     ]);
-    setError(entryError ?? invoiceResult.error?.message ?? accountResult.error?.message ?? "");
-    setEntries(entryError ? [] : financeRows);
+    const loadedAccounts = (accountResult.data ?? []) as Account[];
+    const cash = loadedAccounts.find((account) => account.account_kind === "cash_on_hand");
+    let paymentError: string | undefined;
+    const guestCash: FinanceEntry[] = [];
+    if (cash) {
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabase.from("payments")
+          .select("id,received_at,created_at,transaction_type,amount,payment_reference")
+          .eq("property_id", selectedProperty)
+          .eq("payment_method", "cash")
+          .gte("created_at", cash.created_at)
+          .order("created_at").order("id")
+          .range(offset, offset + pageSize - 1);
+        if (error) { paymentError = error.message; break; }
+        for (const payment of data ?? []) {
+          const refund = payment.transaction_type === "refund";
+          guestCash.push({
+            id: payment.id,
+            property_id: selectedProperty,
+            entry_date: namibiaDate(new Date(payment.received_at)),
+            created_at: payment.created_at,
+            entry_type: refund ? "expense" : "income",
+            category: "Guest cash",
+            description: refund ? "Guest cash refund" : "Guest cash receipt",
+            payment_method: "cash",
+            reference: payment.payment_reference,
+            amount: Math.abs(Number(payment.amount)),
+            vat_amount: 0,
+            bank_status: "excluded",
+            bank_reference: null,
+            account_id: cash.id,
+            destination_account_id: null,
+            destination_bank_status: "unmatched",
+            destination_bank_reference: null,
+            guestCash: true,
+          });
+        }
+        if (!data || data.length < pageSize) break;
+      }
+    }
+    setError(entryError ?? invoiceResult.error?.message ?? accountResult.error?.message ?? paymentError ?? "");
+    setEntries(entryError ? [] : [...financeRows, ...(paymentError ? [] : guestCash)]);
     setInvoices((invoiceResult.data as Invoice[]) ?? []);
-    setAccounts((accountResult.data as Account[]) ?? []);
+    setAccounts(loadedAccounts);
     setLoading(false);
   }, []);
 
@@ -137,9 +179,15 @@ export default function FinancePage() {
   }, [loadEntries]);
 
   const periodEntries = useMemo(() => entries.filter((entry) =>
-    entry.entry_date >= periodStart && entry.entry_date <= periodEnd), [entries, periodStart, periodEnd]);
+    !entry.guestCash && entry.entry_date >= periodStart && entry.entry_date <= periodEnd), [entries, periodStart, periodEnd]);
   const operatingEntries = useMemo(() => periodEntries.filter((entry) => entry.entry_type !== "transfer"), [periodEntries]);
   const selectedAccount = accounts.find((account) => account.id === accountId);
+  const cashOnHand = accounts.find((account) => account.account_kind === "cash_on_hand" && account.is_active);
+  const depositBanks = accounts.filter((account) => account.account_kind === "bank" && account.is_active && account.currency_code === cashOnHand?.currency_code);
+  const overview = useMemo(() => accounts.map((account) => ({
+    account,
+    ...buildAccountStatement(entries, account, periodStart, periodEnd),
+  })), [accounts, entries, periodStart, periodEnd]);
   const accountStatement = useMemo(
     () => buildAccountStatement(entries, selectedAccount, periodStart, periodEnd),
     [entries, selectedAccount, periodStart, periodEnd]
@@ -255,7 +303,8 @@ export default function FinancePage() {
     event.preventDefault();
     if (processing || !propertyId) return;
     const form = new FormData(event.currentTarget);
-    const kind = form.get("kind") === "petty_cash" ? "petty_cash" : "bank";
+    const formKind = form.get("kind");
+    const kind = formKind === "petty_cash" || formKind === "cash_on_hand" ? formKind : "bank";
     const name = String(form.get("name") ?? "").trim();
     const bank = String(form.get("bank") ?? "").trim();
     const opening = Number(form.get("opening") ?? 0);
@@ -271,7 +320,7 @@ export default function FinancePage() {
       const { data, error: accountError } = await supabase.from("bank_accounts").insert({
         property_id: propertyId,
         account_name: name,
-        bank_name: kind === "petty_cash" ? "Cash on hand" : bank,
+        bank_name: kind === "bank" ? bank : "Cash on hand",
         account_kind: kind,
         currency_code: properties.find((property) => property.id === propertyId)?.currency_code ?? "NAD",
         opening_balance: opening,
@@ -285,20 +334,22 @@ export default function FinancePage() {
     }
   }
 
-  async function postTransfer(event: FormEvent<HTMLFormElement>) {
+  async function postTransfer(event: FormEvent<HTMLFormElement>, bankCash = false) {
     event.preventDefault();
-    if (processing || !selectedAccount?.is_active) return;
+    const source = bankCash ? cashOnHand : selectedAccount;
+    if (processing || !source?.is_active) return;
     const form = new FormData(event.currentTarget);
     const destination = accounts.find((account) => account.id === form.get("destination"));
     const date = String(form.get("date") ?? "");
     const amount = Number(form.get("amount"));
     const reference = String(form.get("reference") ?? "").trim();
     if (!date || !reference || !Number.isFinite(amount) || amount <= 0 || !destination?.is_active ||
-        destination.id === selectedAccount.id || destination.currency_code !== selectedAccount.currency_code) {
+        destination.id === source.id || destination.currency_code !== source.currency_code ||
+        (bankCash && destination.account_kind !== "bank")) {
       setError("Choose a different account in the same currency and enter a date, reference and positive amount.");
       return;
     }
-    if (!window.confirm(`Post ${money(amount)} from ${selectedAccount.account_name} to ${destination.account_name}?`)) return;
+    if (!window.confirm(`Post ${money(amount)} from ${source.account_name} to ${destination.account_name}?`)) return;
 
     setProcessing(true);
     setError("");
@@ -312,20 +363,20 @@ export default function FinancePage() {
         property_id: propertyId,
         entry_date: date,
         entry_type: "transfer",
-        category: "Account Transfer",
-        description: `Transfer from ${selectedAccount.account_name} to ${destination.account_name}`,
+        category: bankCash ? "Bank Cash Deposit" : "Account Transfer",
+        description: bankCash ? `Cash deposit into ${destination.account_name}` : `Transfer from ${source.account_name} to ${destination.account_name}`,
         reference,
         amount,
         vat_amount: 0,
-        payment_method: selectedAccount.account_kind === "petty_cash" || destination.account_kind === "petty_cash" ? "cash" : "eft",
-        account_id: selectedAccount.id,
+        payment_method: source.account_kind !== "bank" || destination.account_kind !== "bank" ? "cash" : "eft",
+        account_id: source.id,
         destination_account_id: destination.id,
         created_by: user.id,
       }, { onConflict: "id", ignoreDuplicates: true });
       if (postingError) { setError(postingError.message); return; }
       transferId.current = null;
       await loadEntries(propertyId);
-      setMessage("Transfer posted to both accounts.");
+      setMessage(bankCash ? `Cash deposit recorded. Select ${destination.account_name} in Bank Reconciliation to match it.` : "Transfer posted to both accounts.");
     } finally {
       setProcessing(false);
     }
@@ -384,7 +435,7 @@ export default function FinancePage() {
     const { error: insertError } = await supabase.from("finance_entries").upsert(activeRows.map((row) => ({
       id: row.id, account_id: selectedAccount.id,
       property_id: propertyId, entry_date: row.entry_date, entry_type: row.entry_type,
-      category: row.category.trim(), description: row.description.trim(), payment_method: selectedAccount.account_kind === "petty_cash" ? "cash" : row.payment_method,
+      category: row.category.trim(), description: row.description.trim(), payment_method: selectedAccount.account_kind !== "bank" ? "cash" : row.payment_method,
       reference: row.reference.trim() || null, amount: Number(row.amount), vat_amount: Number(row.vat_amount || 0),
       created_by: auth.user.id,
     })), { onConflict: "id", ignoreDuplicates: true });
@@ -474,13 +525,13 @@ export default function FinancePage() {
       <div style={headerControls}><select value={propertyId} onChange={(e) => changeProperty(e.target.value)} style={propertySelect} aria-label="Property" disabled={loading || processing}>
         {!propertyId && <option value="" disabled>Select property</option>}
         {properties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}</select>
-        <label style={dateLabel}>Account<select value={selectedAccount?.id ?? ""} onChange={(event) => changeAccount(event.target.value)} style={propertySelect} disabled={!propertyId || loading || processing}>
+        {activeTab !== "cash-overview" && activeTab !== "bank-cash" && <label style={dateLabel}>Account<select value={selectedAccount?.id ?? ""} onChange={(event) => changeAccount(event.target.value)} style={propertySelect} disabled={!propertyId || loading || processing}>
           <option value="" disabled>Select account</option>
           {accounts.map((account) => <option key={account.id} value={account.id}>{account.account_name}{account.is_active ? "" : " (Inactive)"}</option>)}
-        </select></label>
-        <label style={dateLabel}>From<input type="date" value={periodStart} max={periodEnd} onChange={(event) => setPeriodStart(event.target.value)} style={dateInput} /></label>
-        <label style={dateLabel}>To<input type="date" value={periodEnd} min={periodStart} onChange={(event) => setPeriodEnd(event.target.value)} style={dateInput} /></label>
-        <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading || ((activeTab === "account-statement" || activeTab === "reconciliation") && !selectedAccount)}>PDF Preview</button></div>
+        </select></label>}
+        {activeTab !== "bank-cash" && <label style={dateLabel}>From<input type="date" value={periodStart} max={periodEnd} onChange={(event) => setPeriodStart(event.target.value)} style={dateInput} /></label>}
+        {activeTab !== "bank-cash" && <label style={dateLabel}>To<input type="date" value={periodEnd} min={periodStart} onChange={(event) => setPeriodEnd(event.target.value)} style={dateInput} /></label>}
+        {activeTab !== "cash-overview" && activeTab !== "bank-cash" && <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading || ((activeTab === "account-statement" || activeTab === "reconciliation") && !selectedAccount)}>PDF Preview</button>}</div>
     </header>
 
     <div style={financeWorkspace}>
@@ -496,16 +547,57 @@ export default function FinancePage() {
       {loading ? <div role="status">Loading finance data…</div> : !propertyId ? (
         <div style={panel}>{error || "Select a property to open Finance."}</div>
       ) : <div style={financePageContent}>
-        {activeTab !== "account-statement" && activeTab !== "reconciliation" && <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
+        {activeTab !== "account-statement" && activeTab !== "reconciliation" && activeTab !== "cash-overview" && activeTab !== "bank-cash" && <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
           <Metric label="Expenses & Payouts" value={money(totals.expenses)} tone="red" />
           <Metric label="Net Cashbook" value={money(totals.balance)} tone={totals.balance >= 0 ? "blue" : "red"} />
           <Metric label="VAT Payable" value={money(totals.vatDue)} tone="silver" /></div>}
         {error && <div style={errorBox}>{error}</div>}{message && <div style={successBox}>{message}</div>}
 
+        {activeTab === "bank-cash" && <section style={panel}>
+          <h2 style={panelTitle}>Bank a cash deposit</h2>
+          <p style={panelText}>Record cash already deposited into a bank. The entry moves funds from Cash on Hand to the receiving bank.</p>
+          {!cashOnHand || depositBanks.length === 0 ? (
+            <button type="button" style={secondaryButton} onClick={() => selectFinanceSection("account-statement")}>Set up cash and bank accounts</button>
+          ) : <form onSubmit={(event) => void postTransfer(event, true)} style={accountForm} onChange={() => { transferId.current = null; }}>
+            <label style={dateLabel}>Receiving bank<select name="destination" defaultValue={depositBanks.length === 1 ? depositBanks[0].id : ""} required style={gridInput}>
+              <option value="" disabled>Select bank</option>
+              {depositBanks.map((account) => <option key={account.id} value={account.id}>{account.account_name}</option>)}
+            </select></label>
+            <label style={dateLabel}>Deposit date<input name="date" type="date" defaultValue={namibiaDate()} required style={gridInput} /></label>
+            <label style={dateLabel}>Amount<input name="amount" type="number" min="0.01" step="0.01" required style={gridInput} /></label>
+            <label style={dateLabel}>Deposit slip reference<input name="reference" maxLength={120} required style={gridInput} /></label>
+            <button type="submit" disabled={processing} style={processButton}>Record cash deposit</button>
+          </form>}
+        </section>}
+
+        {activeTab === "cash-overview" && <section style={panel}>
+          <div style={panelHeading}><div><h2 style={panelTitle}>All cash and bank accounts</h2>
+            <p style={panelText}>Book balances through {displayDate(periodEnd)}. Guest cash receipts and refunds are included from Cash on Hand activation.</p></div></div>
+          <div style={historyWrap}><table style={table}><thead><tr>
+            <th style={th}>Account</th><th style={amountTh}>Opening book balance</th>
+            <th style={amountTh}>Money in</th><th style={amountTh}>Money out</th><th style={amountTh}>Closing book balance</th>
+          </tr></thead><tbody>
+            {overview.map((line) => <tr key={line.account.id}>
+              <td style={td}>{line.account.account_name}{line.account.is_active ? "" : " (Inactive)"}</td>
+              <td style={amountTd}>{money(line.openingBalance, line.account.currency_code)}</td><td style={amountTd}>{money(line.moneyIn, line.account.currency_code)}</td>
+              <td style={amountTd}>{money(line.moneyOut, line.account.currency_code)}</td><td style={amountTd}>{money(line.closingBalance, line.account.currency_code)}</td>
+            </tr>)}
+          </tbody></table></div>
+          <div style={summaryGrid}>
+            {[...new Set(overview.map((line) => line.account.currency_code))].map((currency) => (
+              <Metric key={currency} label={`Combined book balance · ${currency}`}
+                value={money(overview.filter((line) => line.account.currency_code === currency).reduce((total, line) => total + line.closingBalance, 0), currency)}
+                tone="blue" />
+            ))}
+          </div>
+          <button type="button" style={secondaryButton} onClick={() => selectFinanceSection("income-statement")}>View income statement</button>
+        </section>}
+
         {activeTab === "cashbook" && <>
       <div style={panel}>
-        {selectedAccount ? <strong>Posting account · {selectedAccount.account_name}</strong> : "Select a bank or Petty Cash account before posting."}
+        {selectedAccount ? <strong>Posting account · {selectedAccount.account_name}</strong> : "Select an account before posting."}
         {" "}<button type="button" style={secondaryButton} onClick={() => selectFinanceSection("account-statement")}>Accounts &amp; transfers</button>
+        {" "}<button type="button" style={secondaryButton} onClick={() => selectFinanceSection("bank-cash")}>Bank Cash</button>
       </div>
       <section style={panel}><div style={batchHeader}><div><div style={batchNumberStyle}>BATCH {batchNumber}</div>
         <h2 style={panelTitle}>Cashbook Batch Entry</h2><p style={panelText}>Capture several transactions, save the draft, then process the completed batch.</p></div>
@@ -523,7 +615,7 @@ export default function FinancePage() {
           <td style={batchTd}><input value={row.reference} onChange={(e) => updateRow(row.id, "reference", e.target.value)} placeholder="Reference" style={gridInput} /></td>
           <td style={batchTd}><input value={row.description} onChange={(e) => updateRow(row.id, "description", e.target.value)} placeholder="Transaction description" style={gridInput} /></td>
           <td style={batchTd}><input value={row.category} list="finance-account-categories" onChange={(e) => updateRow(row.id, "category", e.target.value)} placeholder="Select account" style={gridInput} /></td>
-          <td style={batchTd}><select value={selectedAccount?.account_kind === "petty_cash" ? "cash" : row.payment_method} disabled={selectedAccount?.account_kind === "petty_cash"} onChange={(e) => updateRow(row.id, "payment_method", e.target.value)} style={gridInput}><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option><option value="account">Account</option></select></td>
+          <td style={batchTd}><select value={selectedAccount && selectedAccount.account_kind !== "bank" ? "cash" : row.payment_method} disabled={Boolean(selectedAccount && selectedAccount.account_kind !== "bank")} onChange={(e) => updateRow(row.id, "payment_method", e.target.value)} style={gridInput}><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option><option value="account">Account</option></select></td>
           <td style={batchTd}><input type="number" min="0.01" step="0.01" value={row.amount} onChange={(e) => updateRow(row.id, "amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
           <td style={batchTd}><input type="number" min="0" step="0.01" value={row.vat_amount} onChange={(e) => updateRow(row.id, "vat_amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
           <td style={batchTd}><button aria-label={`Remove row ${index + 1}`} onClick={() => removeRow(row.id)} style={removeButton}>×</button></td>
@@ -551,6 +643,7 @@ export default function FinancePage() {
             <form onSubmit={addAccount} style={accountForm}>
               <label style={dateLabel}>Type<select name="kind" style={gridInput}>
                 <option value="bank">Bank</option>
+                {!accounts.some((account) => account.account_kind === "cash_on_hand") && <option value="cash_on_hand">Cash on Hand</option>}
                 {!accounts.some((account) => account.account_kind === "petty_cash") && <option value="petty_cash">Petty Cash</option>}
               </select></label>
               <label style={dateLabel}>Account name<input name="name" maxLength={80} required style={gridInput} /></label>
@@ -592,7 +685,7 @@ export default function FinancePage() {
             </div>}
             <section style={panel}>
               <div style={panelHeading}><div><h2 style={panelTitle}>{selectedAccount.account_name} movements</h2>
-                <p style={panelText}>{selectedAccount.account_kind === "petty_cash" ? "Compare this ledger with the cash count and vouchers." : "Compare this ledger with the statement supplied by your bank."}</p></div></div>
+                <p style={panelText}>{selectedAccount.account_kind !== "bank" ? "Compare this ledger with the cash count and vouchers." : "Compare this ledger with the statement supplied by your bank."}</p></div></div>
               <div style={historyWrap}><table style={table}><thead><tr>
                 <th style={th}>Date</th><th style={th}>Details</th><th style={th}>Reference</th>
                 <th style={amountTh}>Movement</th><th style={amountTh}>Book balance</th><th style={th}>Match status</th>
@@ -602,11 +695,11 @@ export default function FinancePage() {
                   <td style={td}>{displayDate(line.entry.entry_date)}</td><td style={td}>{line.entry.description}</td>
                   <td style={td}>{line.reference ?? line.entry.reference ?? "—"}</td>
                   <td style={amountTd}>{money(line.signedAmount)}</td><td style={amountTd}>{money(line.runningBalance)}</td>
-                  <td style={td}>{activeTab === "reconciliation" ? (
+                  <td style={td}>{activeTab === "reconciliation" && !line.entry.guestCash ? (
                     <select aria-label={`Match status for ${line.entry.description}`} value={line.status} onChange={(event) => void setBankStatus(line, event.target.value as MatchStatus)} style={miniSelect}>
                       <option value="unmatched">Unmatched</option><option value="matched">Matched</option><option value="excluded">Excluded</option>
                     </select>
-                  ) : line.status}</td>
+                  ) : line.entry.guestCash ? "Guest folio" : line.status}</td>
                 </tr>)}
               </tbody></table></div>
             </section>
@@ -652,7 +745,12 @@ function HistoryPanel({ title, description, entries, loading }:{ title:string; d
       </tr>)}</tbody></table></div></section>;
 }
 function Metric({label,value,tone}:{label:string;value:string;tone:"green"|"red"|"blue"|"silver"}) { const colors={green:["#EAF4FF","#0D5598"],red:["#EAF4FF","#0D5598"],blue:["#EAF3FF","#175CD3"],silver:["#F1F4F7","#344054"]}; return <div style={{...metricCard,background:colors[tone][0]}}><span style={metricLabel}>{label}</span><strong style={{...metricValue,color:colors[tone][1]}}>{value}</strong></div>; }
-function money(value:number) { return new Intl.NumberFormat("en-NA",{style:"currency",currency:"NAD",minimumFractionDigits:2}).format(Number(value)||0).replace("NAD","N$"); }
+function money(value: number, currency = "NAD") {
+  return new Intl.NumberFormat("en-NA", { style: "currency", currency, currencyDisplay: "code" }).format(Number(value) || 0).replace("NAD", "N$");
+}
+function namibiaDate(date = new Date()) {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Windhoek" }).format(date);
+}
 function today() { return new Date().toISOString().slice(0,10); }
 function monthStart() { const date = new Date(); return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2,"0")}-01`; }
 function displayDate(value:string) { return new Date(`${value}T00:00:00`).toLocaleDateString("en-NA",{day:"2-digit",month:"short",year:"numeric"}); }
