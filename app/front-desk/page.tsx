@@ -3,6 +3,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -113,11 +114,32 @@ export default function FrontDeskPage() {
   const [message, setMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
-  const today = getTodayString();
+  const [today, setToday] = useState(getTodayString);
+  const loadVersion = useRef(0);
+  const loadPending = useRef(false);
 
   useEffect(() => {
     initialisePage();
   }, []);
+
+  // Refresh the Namibia calendar day and shared data even if this tab stays open.
+  useEffect(() => {
+    if (!propertyId) return;
+    const refresh = () => {
+      setToday(getTodayString());
+      if (!document.hidden && !loadPending.current) {
+        void loadFrontDesk(propertyId, properties, true);
+      }
+    };
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [propertyId, properties]);
 
   async function initialisePage() {
     setLoading(true);
@@ -161,7 +183,8 @@ export default function FrontDeskPage() {
 
   async function loadFrontDesk(
     selectedPropertyId: string,
-    propertyRowsForNames: Property[] = properties
+    propertyRowsForNames: Property[] = properties,
+    background = false
   ) {
     if (!selectedPropertyId) {
       setReservations([]);
@@ -170,7 +193,9 @@ export default function FrontDeskPage() {
       return;
     }
 
-    setLoading(true);
+    const version = ++loadVersion.current;
+    loadPending.current = true;
+    if (!background) setLoading(true);
     setErrorMessage("");
 
     try {
@@ -268,9 +293,9 @@ export default function FrontDeskPage() {
         paymentResult,
         roomResult,
       ] = await Promise.all([
-        reservationQuery,
-        paymentQuery,
-        roomQuery,
+        fetchAllRows(reservationQuery.order("id")),
+        fetchAllRows(paymentQuery.order("id")),
+        fetchAllRows(roomQuery.order("id")),
       ]);
 
       if (reservationResult.error) {
@@ -290,6 +315,8 @@ export default function FrontDeskPage() {
           roomResult.error.message
         );
       }
+
+      if (version !== loadVersion.current) return;
 
       const propertyNameById =
         new Map(
@@ -342,13 +369,17 @@ export default function FrontDeskPage() {
         roomRows
       );
     } catch (error) {
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not load Front Desk information."
-      );
+      if (version === loadVersion.current) {
+        setErrorMessage(
+          "Front Desk refresh failed; displayed data may be out of date. " +
+          (error instanceof Error ? error.message : "")
+        );
+      }
     } finally {
-      setLoading(false);
+      if (version === loadVersion.current) {
+        loadPending.current = false;
+        setLoading(false);
+      }
     }
   }
 
@@ -422,23 +453,21 @@ export default function FrontDeskPage() {
     );
   }, [reservations, today]);
 
-  const inHouse = useMemo(() => {
-    return reservations.filter(
-      (reservation) =>
-        reservation.status ===
-        "checked_in"
-    );
-  }, [reservations]);
+  const inHouse = useMemo(
+    () => reservations.filter((reservation) => isCurrentStay(reservation, today)),
+    [reservations, today]
+  );
 
-  const departuresToday = useMemo(() => {
-    return reservations.filter(
-      (reservation) =>
-        reservation.departure_date ===
-          today &&
-        reservation.status ===
-          "checked_in"
-    );
-  }, [reservations, today]);
+  const overdueStays = useMemo(
+    () => reservations.filter((reservation) => isOpenStay(reservation) &&
+      reservation.departure_date < today),
+    [reservations, today]
+  );
+
+  const departuresToday = useMemo(
+    () => inHouse.filter((reservation) => reservation.departure_date === today),
+    [inHouse, today]
+  );
 
   const outstandingReservations =
     useMemo(() => {
@@ -506,61 +535,16 @@ export default function FrontDeskPage() {
     );
   }, [rooms]);
 
-  const occupiedRoomIdsToday =
-    useMemo(() => {
-      const occupied =
-        new Set<string>();
+  const occupiedRoomIdsToday = useMemo(
+    () => currentRoomIds(inHouse, activeRooms, today), [inHouse, activeRooms, today]
+  );
 
-      for (const reservation of reservations) {
-        if (
-          ![
-            "provisional",
-            "confirmed",
-            "checked_in",
-          ].includes(
-            reservation.status
-          )
-        ) {
-          continue;
-        }
+  const unavailableTonightIds = useMemo(
+    () => unavailableRoomIds(reservations, activeRooms, today),
+    [reservations, activeRooms, today]
+  );
 
-        for (
-          const item of
-            reservation.reservation_rooms
-        ) {
-          if (!item.room_id) {
-            continue;
-          }
-
-          const arrival =
-            item.arrival_date ||
-            reservation.arrival_date;
-
-          const departure =
-            item.departure_date ||
-            reservation.departure_date;
-
-          if (
-            today >= arrival &&
-            today < departure
-          ) {
-            occupied.add(
-              item.room_id
-            );
-          }
-        }
-      }
-
-      return occupied;
-    }, [reservations, today]);
-
-  const availableTonight =
-    activeRooms.filter(
-      (room) =>
-        !occupiedRoomIdsToday.has(
-          room.id
-        )
-    ).length;
+  const availableTonight = activeRooms.length - unavailableTonightIds.size;
 
   const totalOutstanding =
     outstandingReservations.reduce(
@@ -615,51 +599,11 @@ export default function FrontDeskPage() {
                   "active"
             );
 
-          const occupiedIds =
-            new Set<string>();
-
-          for (
-            const reservation of
-              propertyReservations
-          ) {
-            if (
-              ![
-                "provisional",
-                "confirmed",
-                "checked_in",
-              ].includes(
-                reservation.status
-              )
-            ) {
-              continue;
-            }
-
-            for (
-              const item of
-                reservation.reservation_rooms
-            ) {
-              if (!item.room_id) {
-                continue;
-              }
-
-              const arrival =
-                item.arrival_date ||
-                reservation.arrival_date;
-
-              const departure =
-                item.departure_date ||
-                reservation.departure_date;
-
-              if (
-                today >= arrival &&
-                today < departure
-              ) {
-                occupiedIds.add(
-                  item.room_id
-                );
-              }
-            }
-          }
+          const currentStays = propertyReservations.filter(
+            (reservation) => isCurrentStay(reservation, today)
+          );
+          const occupiedIds = currentRoomIds(currentStays, propertyRooms, today);
+          const unavailableIds = unavailableRoomIds(propertyReservations, propertyRooms, today);
 
           const arrivals =
             propertyReservations.filter(
@@ -674,21 +618,11 @@ export default function FrontDeskPage() {
                 )
             ).length;
 
-          const departures =
-            propertyReservations.filter(
-              (reservation) =>
-                reservation.departure_date ===
-                  today &&
-                reservation.status ===
-                  "checked_in"
-            ).length;
+          const departures = currentStays.filter(
+            (reservation) => reservation.departure_date === today
+          ).length;
 
-          const inHouseCount =
-            propertyReservations.filter(
-              (reservation) =>
-                reservation.status ===
-                "checked_in"
-            ).length;
+          const inHouseCount = guestCount(currentStays);
 
           const dirtyCount =
             propertyRooms.filter(
@@ -702,7 +636,7 @@ export default function FrontDeskPage() {
             Math.max(
               0,
               propertyRooms.length -
-                occupiedIds.size
+                unavailableIds.size
             );
 
           const outstanding =
@@ -1117,8 +1051,8 @@ export default function FrontDeskPage() {
 
         <SummaryCard
           label="In House"
-          value={inHouse.length}
-          description="Guests staying"
+          value={guestCount(inHouse)}
+          description="Guests in current stays"
           tone="blue"
         />
 
@@ -1136,7 +1070,7 @@ export default function FrontDeskPage() {
           value={
             availableTonight
           }
-          description="Rooms tonight"
+          description="Unblocked rooms tonight"
           tone="green"
         />
 
@@ -1171,6 +1105,16 @@ export default function FrontDeskPage() {
           tone="revenue"
         />
       </section>
+
+      <div style={subtitleStyle}>
+        Live Namibia date · refreshes every 30 seconds · {occupiedRoomIdsToday.size}/{activeRooms.length} active rooms currently occupied
+      </div>
+
+      {overdueStays.length > 0 && (
+        <div style={errorBox}>
+          {overdueStays.length} overdue check-ins require review. They are excluded from current-stay guest counts; assigned rooms remain blocked until staff confirm checkout or extend the stay.
+        </div>
+      )}
 
       {propertyId ===
         ALL_PROPERTIES_ID &&
@@ -1263,8 +1207,8 @@ export default function FrontDeskPage() {
 
             <Panel
               title="Currently In House"
-              count={inHouse.length}
-              subtitle="Guests currently staying"
+              count={guestCount(inHouse)}
+              subtitle="Current stays (adults and children)"
               accent="green"
             >
               {inHouse.length === 0 ? (
@@ -1322,6 +1266,20 @@ export default function FrontDeskPage() {
                   )
               )}
             </Panel>
+
+            {overdueStays.length > 0 && (
+              <Panel title="Overdue Check-outs" count={overdueStays.length}
+                subtitle="Confirm departure or extend the reservation" accent="warning">
+                {overdueStays.map((reservation) => (
+                  <GuestRow key={reservation.id} reservation={reservation}
+                    balance={balanceForReservation(reservation)}
+                    actionLabel="Check Out" actionDisabled={updatingId === reservation.id}
+                    onOpen={() => router.push(`/reservations/${reservation.id}`)}
+                    onAction={() => checkOut(reservation)}
+                  />
+                ))}
+              </Panel>
+            )}
           </div>
 
           {/* =================================================
@@ -2490,62 +2448,86 @@ function normaliseHousekeeping(
   return "clean";
 }
 
-function getLocalDateStringFromTimestamp(
-  value: string | null
-) {
-  if (!value) {
-    return "";
-  }
+function namibiaDate(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Windhoek", year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(date);
+  const value = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${value("year")}-${value("month")}-${value("day")}`;
+}
 
-  const date =
-    new Date(value);
-
-  const year =
-    date.getFullYear();
-
-  const month =
-    String(
-      date.getMonth() + 1
-    ).padStart(
-      2,
-      "0"
-    );
-
-  const day =
-    String(
-      date.getDate()
-    ).padStart(
-      2,
-      "0"
-    );
-
-  return `${year}-${month}-${day}`;
+function getLocalDateStringFromTimestamp(value: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : namibiaDate(date);
 }
 
 function getTodayString() {
-  const date =
-    new Date();
+  return namibiaDate(new Date());
+}
 
-  const year =
-    date.getFullYear();
+function isOpenStay(reservation: Reservation) {
+  return reservation.status === "checked_in" && !reservation.checked_out_at;
+}
 
-  const month =
-    String(
-      date.getMonth() + 1
-    ).padStart(
-      2,
-      "0"
-    );
+function isCurrentStay(reservation: Reservation, today: string) {
+  return isOpenStay(reservation) &&
+    reservation.arrival_date <= today && reservation.departure_date >= today;
+}
 
-  const day =
-    String(
-      date.getDate()
-    ).padStart(
-      2,
-      "0"
-    );
+function guestCount(reservations: Reservation[]) {
+  return reservations.reduce((total, reservation) =>
+    total + Math.max(0, Number(reservation.adults) || 0) +
+      Math.max(0, Number(reservation.children) || 0), 0);
+}
 
-  return `${year}-${month}-${day}`;
+function currentRoomIds(stays: Reservation[], rooms: Room[], today: string) {
+  const activeIds = new Set(rooms.map((room) => room.id));
+  const occupied = new Set<string>();
+  for (const stay of stays) {
+    for (const item of stay.reservation_rooms ?? []) {
+      if (item.room_id && activeIds.has(item.room_id) &&
+        (item.arrival_date || stay.arrival_date) <= today &&
+        (item.departure_date || stay.departure_date) >= today) {
+        occupied.add(item.room_id);
+      }
+    }
+  }
+  return occupied;
+}
+
+function unavailableRoomIds(reservations: Reservation[], rooms: Room[], today: string) {
+  const activeIds = new Set(rooms.map((room) => room.id));
+  const blocked = new Set<string>();
+  for (const reservation of reservations) {
+    if (!["provisional", "confirmed"].includes(reservation.status) && !isOpenStay(reservation)) continue;
+    for (const item of reservation.reservation_rooms ?? []) {
+      if (!item.room_id || !activeIds.has(item.room_id)) continue;
+      const arrival = item.arrival_date || reservation.arrival_date;
+      const departure = item.departure_date || reservation.departure_date;
+      // Departure day is not a reserved night. However, unresolved checked-in
+      // stays past departure must be held until reception confirms their status.
+      if ((arrival <= today && today < departure) ||
+          (isOpenStay(reservation) && reservation.departure_date < today && arrival <= today)) {
+        blocked.add(item.room_id);
+      }
+    }
+  }
+  return blocked;
+}
+
+async function fetchAllRows<T>(query: {
+  range: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+}): Promise<{ data: T[]; error: { message: string } | null }> {
+  const rows: T[] = [];
+  const pageSize = 500;
+  for (let start = 0; ; start += pageSize) {
+    const result = await query.range(start, start + pageSize - 1);
+    if (result.error) return { data: [], error: result.error };
+    const page = result.data ?? [];
+    rows.push(...page);
+    if (page.length < pageSize) return { data: rows, error: null };
+  }
 }
 
 function parseDate(
