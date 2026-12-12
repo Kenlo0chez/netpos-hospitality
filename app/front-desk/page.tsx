@@ -115,6 +115,7 @@ export default function FrontDeskPage() {
   const [errorMessage, setErrorMessage] = useState("");
 
   const [today, setToday] = useState(getTodayString);
+  const [clockSource, setClockSource] = useState("connecting");
   const loadVersion = useRef(0);
   const loadPending = useRef(false);
 
@@ -125,16 +126,44 @@ export default function FrontDeskPage() {
   // Refresh the Namibia calendar day and shared data even if this tab stays open.
   useEffect(() => {
     if (!propertyId) return;
+    let disposed = false;
+    let clockPending = false;
+    const refreshClock = async () => {
+      if (clockPending) return;
+      clockPending = true;
+      try {
+        const response = await fetch("/api/front-desk-date", { cache: "no-store" });
+        if (!response.ok) throw new Error("Date sync unavailable");
+        const result = await response.json();
+        if (typeof result.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(result.date)) {
+          throw new Error("Invalid date response");
+        }
+        if (!disposed) {
+          setToday(result.date);
+          setClockSource("server");
+        }
+      } catch {
+        if (!disposed) {
+          setToday(getTodayString());
+          setClockSource("device fallback");
+        }
+      } finally {
+        clockPending = false;
+      }
+    };
     const refresh = () => {
-      setToday(getTodayString());
-      if (!document.hidden && !loadPending.current) {
+      if (document.hidden) return;
+      void refreshClock();
+      if (!loadPending.current) {
         void loadFrontDesk(propertyId, properties, true);
       }
     };
+    void refreshClock();
     const timer = window.setInterval(refresh, 30000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
+      disposed = true;
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
@@ -1107,7 +1136,7 @@ export default function FrontDeskPage() {
       </section>
 
       <div style={subtitleStyle}>
-        Live Namibia date · refreshes every 30 seconds · {occupiedRoomIdsToday.size}/{activeRooms.length} active rooms currently occupied
+        Namibia date ({clockSource}) · refreshes every 30 seconds · {occupiedRoomIdsToday.size}/{activeRooms.length} active rooms currently occupied
       </div>
 
       {overdueStays.length > 0 && (
