@@ -93,6 +93,25 @@ export default function ReservationsPage() {
     initialisePage();
   }, []);
 
+  // Keep the board aligned with check-ins and check-outs made in another tab.
+  useEffect(() => {
+    if (properties.length === 0) {
+      return;
+    }
+
+    const refreshReservations = () => {
+      void loadReservations(properties.map((property) => property.id));
+    };
+
+    window.addEventListener("focus", refreshReservations);
+    const interval = window.setInterval(refreshReservations, 30000);
+
+    return () => {
+      window.removeEventListener("focus", refreshReservations);
+      window.clearInterval(interval);
+    };
+  }, [properties]);
+
   async function initialisePage() {
     setLoading(true);
 
@@ -251,7 +270,13 @@ export default function ReservationsPage() {
         const departure =
           reservationRoom.departure_date || reservation.departure_date;
 
-        if (date >= arrival && date < departure) {
+        const isCurrentCheckedInDeparture =
+          reservation.status === "checked_in" && date === today;
+
+        if (
+          date >= arrival &&
+          (date < departure || isCurrentCheckedInDeparture)
+        ) {
           return {
             reservation,
             reservationRoom,
@@ -1412,9 +1437,13 @@ function countOccupiedRoomsForDate(
         reservationRoom.departure_date ||
         reservation.departure_date;
 
+      const isCurrentCheckedInDeparture =
+        reservation.status === "checked_in" &&
+        date === getTodayString();
+
       if (
         date >= arrival &&
-        date < departure
+        (date < departure || isCurrentCheckedInDeparture)
       ) {
         occupied.add(
           reservationRoom.room_id
@@ -1468,19 +1497,18 @@ function parseDate(
 }
 
 function getTodayString() {
-  const date = new Date();
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Windhoek",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
 
-  const year = date.getFullYear();
+  const values = Object.fromEntries(
+    parts.map((part) => [part.type, part.value])
+  );
 
-  const month = String(
-    date.getMonth() + 1
-  ).padStart(2, "0");
-
-  const day = String(
-    date.getDate()
-  ).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
 function addDays(
