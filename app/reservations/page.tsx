@@ -1497,19 +1497,18 @@ function parseDate(
 }
 
 function getTodayString() {
-  const date = new Date();
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Windhoek",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
 
-  const year = date.getFullYear();
+  const values = Object.fromEntries(
+    parts.map((part) => [part.type, part.value])
+  );
 
-  const month = String(
-    date.getMonth() + 1
-  ).padStart(2, "0");
-
-  const day = String(
-    date.getDate()
-  ).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
 function addDays(
