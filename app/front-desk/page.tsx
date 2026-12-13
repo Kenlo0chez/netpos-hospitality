@@ -1079,9 +1079,9 @@ export default function FrontDeskPage() {
         />
 
         <SummaryCard
-          label="In House"
-          value={guestCount(inHouse)}
-          description="Guests in current stays"
+          label="Occupied Rooms"
+          value={occupiedRoomIdsToday.size}
+          description={`Rooms occupied · ${guestCount(inHouse)} guests`}
           tone="blue"
         />
 
@@ -1236,8 +1236,8 @@ export default function FrontDeskPage() {
 
             <Panel
               title="Currently In House"
-              count={guestCount(inHouse)}
-              subtitle="Current stays (adults and children)"
+              count={occupiedRoomIdsToday.size}
+              subtitle={`Occupied rooms · ${guestCount(inHouse)} guests`}
               accent="green"
             >
               {inHouse.length === 0 ? (
@@ -1688,7 +1688,7 @@ function PropertyPerformanceTable({
                 Arrivals
               </th>
               <th style={propertyPerformanceTh}>
-                In House
+                Guests In House
               </th>
               <th style={propertyPerformanceTh}>
                 Departures
