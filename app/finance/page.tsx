@@ -4,15 +4,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { supabase } from "@/src/lib/supabase";
 import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 import { scopeProperties, ALL_PROPERTIES_ID, getWorkspaceProperty } from "@/src/lib/propertyAccess";
+import BankReconciliation from "./components/BankReconciliation";
+import GeneralLedger from "./components/GeneralLedger";
 import { openPrintPreview } from "@/src/lib/printPreview";
 import { buildAccountStatement, type Account, type FinanceEntry, type MatchStatus, type PostingType, type StatementLine } from "@/src/lib/financeLedger";
 
-type Tab = "cashbook" | "bank-cash" | "cash-overview" | "account-statement" | "reconciliation" | "vat" | "payouts" | "income-statement";
+type RegisterAccount = Account & { full_ledger_access: boolean };
+type AccountLink = { property_id: string; account_id: string };
+
+type Tab = "cashbook" | "bank-cash" | "cash-overview" | "account-statement" | "reconciliation" | "vat" | "payouts" | "income-statement" | "general-ledger";
 type EntryType = PostingType;
 type Property = { id: string; name: string; vat_rate: number; currency_code: string };
 type BatchRow = {
   id: string; entry_date: string; entry_type: EntryType; reference: string; account_id?: string;
-  description: string; category: string; payment_method: string; amount: string; vat_amount: string;
+  description: string; category: string; payment_method: string; amount: string; vat_amount: string; gl_account_code?: string;
 };
 type Invoice = {
   id: string; property_id: string; invoice_number: string; invoice_date: string;
@@ -25,7 +30,8 @@ const tabs: { id: Tab; label: string; hint: string }[] = [
   { id: "cash-overview", label: "Cash Overview", hint: "All account balances" },
   { id: "bank-cash", label: "Bank Cash", hint: "Record a cash deposit" },
   { id: "account-statement", label: "Account Statement", hint: "Bank, petty cash and transfers" },
-  { id: "reconciliation", label: "Bank Reconciliation", hint: "Match bank activity" },
+  { id: "reconciliation", label: "Bank Reconciliation", hint: "Import and match statements" },
+  { id: "general-ledger", label: "General Ledger", hint: "Chart, journals and trial balance" },
   { id: "vat", label: "VAT Report", hint: "VAT collected and paid" },
   { id: "payouts", label: "Payouts", hint: "Cash paid out" },
   { id: "income-statement", label: "Income Statement", hint: "Revenue, expenses and profit" },
@@ -48,7 +54,9 @@ export default function FinancePage() {
   const [activeTab, setActiveTab] = useState<Tab>("cashbook");
   const [properties, setProperties] = useState<Property[]>([]);
   const [propertyId, setPropertyId] = useState("");
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [postingCodes, setPostingCodes] = useState<{ code: string; name: string }[]>([]);
+  const [accounts, setAccounts] = useState<RegisterAccount[]>([]);
+  const [accountLinks, setAccountLinks] = useState<AccountLink[]>([]);
   const [accountId, setAccountId] = useState("");
   const transferId = useRef<string | null>(null);
   const [entries, setEntries] = useState<FinanceEntry[]>([]);
@@ -63,6 +71,7 @@ export default function FinancePage() {
   const [draftSaved, setDraftSaved] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const propertyNameFor = (id: string) => properties.find((property) => property.id === id)?.name ?? "Archived property";
 
   useEffect(() => {
     function openRequestedSection() {
@@ -84,16 +93,14 @@ export default function FinancePage() {
     window.history.replaceState(null, "", `#${section}`);
   }
 
-  const loadEntries = useCallback(async (selectedProperty: string) => {
-    if (!selectedProperty) return;
-    setLoading(true); setError("");
+  const loadEntries = useCallback(async (selectedProperty: string, background = false) => {
+    if (!background) setLoading(true); setError("");
     const financeRows: FinanceEntry[] = [];
     const pageSize = 500;
     const loadFinanceRows = async () => {
       for (let offset = 0; ; offset += pageSize) {
         const { data, error } = await supabase.from("finance_entries")
-          .select("id,property_id,entry_date,created_at,entry_type,category,description,payment_method,reference,amount,vat_amount,bank_status,bank_reference,account_id,destination_account_id,destination_bank_status,destination_bank_reference")
-          .eq("property_id", selectedProperty)
+          .select("id,property_id,entry_date,created_at,entry_type,category,description,payment_method,reference,amount,vat_amount,bank_status,bank_reference,account_id,destination_account_id,destination_bank_status,destination_bank_reference,reversal_of")
           .order("entry_date", { ascending: false })
           .order("created_at", { ascending: false })
           .order("id")
@@ -104,19 +111,22 @@ export default function FinancePage() {
         if (!data || data.length < pageSize) return null;
       }
     };
-    const [entryError, invoiceResult, accountResult] = await Promise.all([
+    const [entryError, invoiceResult, accountResult, linkResult, chartResult] = await Promise.all([
       loadFinanceRows(),
-      supabase.from("invoices")
+      selectedProperty ? supabase.from("invoices")
         .select("id,property_id,invoice_number,invoice_date,status,total_amount,vat_amount")
         .eq("property_id", selectedProperty).neq("status", "void").neq("status", "draft")
-        .order("invoice_date", { ascending: false }),
-      supabase.from("bank_accounts")
-        .select("id,account_name,bank_name,account_kind,currency_code,opening_balance,is_active,created_at")
-        .eq("property_id", selectedProperty)
+        .order("invoice_date", { ascending: false }) : Promise.resolve({ data: [], error: null }),
+      supabase.from("finance_account_register")
+        .select("id,account_name,bank_name,account_kind,currency_code,opening_balance,is_active,created_at,full_ledger_access")
         .order("account_kind").order("account_name"),
+      supabase.from("finance_account_properties").select("property_id,account_id"),
+      selectedProperty ? supabase.from("gl_accounts").select("code,name").eq("property_id", selectedProperty).eq("is_control", false).eq("is_active", true).order("code") : Promise.resolve({ data: [], error: null }),
     ]);
-    const loadedAccounts = (accountResult.data ?? []) as Account[];
-    const cash = loadedAccounts.find((account) => account.account_kind === "cash_on_hand");
+    const loadedAccounts = (accountResult.data ?? []) as RegisterAccount[];
+    const links = (linkResult.data ?? []) as AccountLink[];
+    const cash = loadedAccounts.find((account) => account.account_kind === "cash_on_hand"
+      && links.some((link) => link.account_id === account.id && link.property_id === selectedProperty));
     let paymentError: string | undefined;
     const guestCash: FinanceEntry[] = [];
     if (cash) {
@@ -155,10 +165,12 @@ export default function FinancePage() {
         if (!data || data.length < pageSize) break;
       }
     }
-    setError(entryError ?? invoiceResult.error?.message ?? accountResult.error?.message ?? paymentError ?? "");
+    setError(entryError ?? invoiceResult.error?.message ?? accountResult.error?.message ?? linkResult.error?.message ?? chartResult.error?.message ?? paymentError ?? "");
     setEntries(entryError ? [] : [...financeRows, ...(paymentError ? [] : guestCash)]);
     setInvoices((invoiceResult.data as Invoice[]) ?? []);
     setAccounts(loadedAccounts);
+    setPostingCodes(chartResult.data ?? []);
+    setAccountLinks(links);
     setLoading(false);
   }, []);
 
@@ -171,36 +183,51 @@ export default function FinancePage() {
       setProperties(rows);
       const initial = getWorkspaceProperty(rows, false);
       setPropertyId(initial);
-      if (!initial) { setLoading(false); return; }
-      await restoreDraft(initial);
+      if (!rows.length) { setLoading(false); return; }
+      if (initial) await restoreDraft(initial);
       await loadEntries(initial);
     }
     initialise();
   }, [loadEntries]);
 
+  const accountFirst = activeTab === "cashbook" || activeTab === "account-statement" || activeTab === "reconciliation";
+  const reloadBooks = useCallback(() => loadEntries(propertyId, true), [loadEntries, propertyId]);
+  const selectedAccount = accounts.find((account) => account.id === accountId && (account.account_kind === "bank" || accountLinks.some((link) => link.account_id === account.id && link.property_id === propertyId)));
+  const linkedPropertyIds = accountLinks.filter((link) => link.account_id === accountId).map((link) => link.property_id);
+  const postingAccountLinked = linkedPropertyIds.includes(propertyId);
+  const propertyAccounts = accounts.filter((account) => accountLinks.some((link) => link.account_id === account.id && link.property_id === propertyId));
   const periodEntries = useMemo(() => entries.filter((entry) =>
-    !entry.guestCash && entry.entry_date >= periodStart && entry.entry_date <= periodEnd), [entries, periodStart, periodEnd]);
+    !entry.guestCash && entry.entry_date >= periodStart && entry.entry_date <= periodEnd &&
+    (activeTab === "cashbook" && accountId ? entry.account_id === accountId : entry.property_id === propertyId)
+  ), [entries, periodStart, periodEnd, activeTab, accountId, propertyId]);
   const operatingEntries = useMemo(() => periodEntries.filter((entry) => entry.entry_type !== "transfer"), [periodEntries]);
-  const selectedAccount = accounts.find((account) => account.id === accountId);
-  const cashOnHand = accounts.find((account) => account.account_kind === "cash_on_hand" && account.is_active);
-  const depositBanks = accounts.filter((account) => account.account_kind === "bank" && account.is_active && account.currency_code === cashOnHand?.currency_code);
-  const overview = useMemo(() => accounts.map((account) => ({
+  const reportingEntries = useMemo(() => {
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    return periodEntries.flatMap((entry) => {
+      if (entry.entry_type === "transfer") return [];
+      const original = entry.reversal_of ? byId.get(entry.reversal_of) : undefined;
+      return original ? [{ ...entry, entry_type: original.entry_type, amount: -Number(entry.amount), vat_amount: -Number(entry.vat_amount) }] : [entry];
+    });
+  }, [entries, periodEntries]);
+  const cashOnHand = propertyAccounts.find((account) => account.account_kind === "cash_on_hand" && account.is_active);
+  const depositBanks = propertyAccounts.filter((account) => account.account_kind === "bank" && account.is_active && account.currency_code === cashOnHand?.currency_code);
+  const overview = useMemo(() => accounts.filter((account) => account.full_ledger_access && (account.account_kind === "bank" || accountLinks.some((link) => link.account_id === account.id && link.property_id === propertyId))).map((account) => ({
     account,
     ...buildAccountStatement(entries, account, periodStart, periodEnd),
-  })), [accounts, entries, periodStart, periodEnd]);
+  })), [accounts, accountLinks, propertyId, entries, periodStart, periodEnd]);
   const accountStatement = useMemo(
-    () => buildAccountStatement(entries, selectedAccount, periodStart, periodEnd),
+    () => buildAccountStatement(entries, selectedAccount?.full_ledger_access ? selectedAccount : undefined, periodStart, periodEnd),
     [entries, selectedAccount, periodStart, periodEnd]
   );
   const filtered = useMemo(() => activeTab === "payouts"
     ? periodEntries.filter((entry) => entry.entry_type === "payout") : periodEntries, [activeTab, periodEntries]);
   const totals = useMemo(() => {
-    const income = periodEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.amount), 0);
-    const expenses = operatingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.amount), 0);
-    const outputVat = periodEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.vat_amount), 0);
-    const inputVat = operatingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.vat_amount), 0);
+    const income = reportingEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.amount), 0);
+    const expenses = reportingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.amount), 0);
+    const outputVat = reportingEntries.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.vat_amount), 0);
+    const inputVat = reportingEntries.filter((e) => e.entry_type !== "income").reduce((s, e) => s + Number(e.vat_amount), 0);
     return { income, expenses, balance: income - expenses, outputVat, inputVat, vatDue: outputVat - inputVat };
-  }, [periodEntries, operatingEntries]);
+  }, [reportingEntries]);
   const reconciliation = useMemo(() => {
     const matched = accountStatement.lines.filter((line) => line.status === "matched");
     const unmatched = accountStatement.lines.filter((line) => line.status === "unmatched");
@@ -223,11 +250,11 @@ export default function FinancePage() {
   const statement = useMemo(() => {
     const periodInvoices = invoices.filter((invoice) => invoice.invoice_date >= periodStart && invoice.invoice_date <= periodEnd);
     const accommodationRevenue = periodInvoices.reduce((sum, invoice) => sum + Math.max(0, Number(invoice.total_amount) - Number(invoice.vat_amount)), 0);
-    const otherIncome = periodEntries.filter((entry) => entry.entry_type === "income")
-      .reduce((sum, entry) => sum + Math.max(0, Number(entry.amount) - Number(entry.vat_amount)), 0);
-    const expenseGroups = operatingEntries.filter((entry) => entry.entry_type !== "income").reduce<Record<string, number>>((groups, entry) => {
+    const otherIncome = reportingEntries.filter((entry) => entry.entry_type === "income")
+      .reduce((sum, entry) => sum + Number(entry.amount) - Number(entry.vat_amount), 0);
+    const expenseGroups = reportingEntries.filter((entry) => entry.entry_type !== "income").reduce<Record<string, number>>((groups, entry) => {
       const category = entry.category.trim() || "Uncategorised";
-      groups[category] = (groups[category] ?? 0) + Math.max(0, Number(entry.amount) - Number(entry.vat_amount));
+      groups[category] = (groups[category] ?? 0) + Number(entry.amount) - Number(entry.vat_amount);
       return groups;
     }, {});
     const expenses = Object.values(expenseGroups).reduce((sum, amount) => sum + amount, 0);
@@ -237,7 +264,7 @@ export default function FinancePage() {
       margin: revenue > 0 ? (profit / revenue) * 100 : 0,
       expenseGroups: Object.entries(expenseGroups).sort((a, b) => b[1] - a[1]),
       invoiceCount: periodInvoices.length, entryCount: operatingEntries.length };
-  }, [periodEntries, operatingEntries, invoices, periodStart, periodEnd]);
+  }, [reportingEntries, operatingEntries, invoices, periodStart, periodEnd]);
 
   useEffect(() => {
     function protectUnsavedBatch(event: BeforeUnloadEvent) {
@@ -249,12 +276,12 @@ export default function FinancePage() {
     return () => window.removeEventListener("beforeunload", protectUnsavedBatch);
   }, [draftSaved, hasActiveBatchRows]);
 
-  async function restoreDraft(selectedProperty: string) {
+  async function restoreDraft(selectedProperty: string, preserveAccount = false) {
     const unsaved = unsavedBatches.current.get(selectedProperty);
     if (unsaved) {
       unsavedBatches.current.delete(selectedProperty);
       setBatchRows(unsaved);
-      setAccountId(unsaved[0]?.account_id ?? "");
+      if (!preserveAccount || unsaved[0]?.account_id) setAccountId(unsaved[0]?.account_id ?? "");
       setDraftSaved(false);
       return;
     }
@@ -262,7 +289,7 @@ export default function FinancePage() {
     if (!draftError && Array.isArray(data?.rows) && data.rows.length > 0) {
       const rows = data.rows as BatchRow[];
       setBatchRows(rows);
-      setAccountId(rows[0]?.account_id ?? "");
+      if (!preserveAccount || rows[0]?.account_id) setAccountId(rows[0]?.account_id ?? "");
       setDraftSaved(true);
       return;
     }
@@ -270,7 +297,7 @@ export default function FinancePage() {
       const saved = localStorage.getItem(`netpos_finance_batch_${selectedProperty}`);
       const rows = saved ? JSON.parse(saved) as BatchRow[] : createRows();
       setBatchRows(rows);
-      setAccountId(rows[0]?.account_id ?? "");
+      if (!preserveAccount || rows[0]?.account_id) setAccountId(rows[0]?.account_id ?? "");
       setDraftSaved(Boolean(saved));
     }
     catch { setBatchRows(createRows()); setDraftSaved(false); }
@@ -282,13 +309,12 @@ export default function FinancePage() {
     }
     setLoading(true);
     setPropertyId(next);
-    setAccountId("");
-    setAccounts([]);
+
     transferId.current = null;
     setEntries([]);
     setInvoices([]);
     setMessage("");
-    await restoreDraft(next);
+    await restoreDraft(next, true);
     await loadEntries(next);
   }
   function changeAccount(next: string) {
@@ -297,6 +323,24 @@ export default function FinancePage() {
     if (hasActiveBatchRows) setDraftSaved(false);
     transferId.current = null;
     setAccountId(next);
+  }
+
+  async function linkAccount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (processing || !selectedAccount?.is_active || selectedAccount.account_kind !== "bank") return;
+    const target = String(new FormData(event.currentTarget).get("property") ?? "");
+    if (!target || linkedPropertyIds.includes(target)) return;
+    setProcessing(true);
+    setError("");
+    setMessage("");
+    try {
+      const { error: linkError } = await supabase.from("finance_account_properties").insert({ property_id: target, account_id: selectedAccount.id });
+      if (linkError && linkError.code !== "23505") { setError(linkError.message); return; }
+      await loadEntries(propertyId);
+      setMessage("The property can now post to this bank account.");
+    } finally {
+      setProcessing(false);
+    }
   }
 
   async function addAccount(event: FormEvent<HTMLFormElement>) {
@@ -337,9 +381,9 @@ export default function FinancePage() {
   async function postTransfer(event: FormEvent<HTMLFormElement>, bankCash = false) {
     event.preventDefault();
     const source = bankCash ? cashOnHand : selectedAccount;
-    if (processing || !source?.is_active) return;
+    if (processing || !source?.is_active || (!bankCash && !postingAccountLinked)) return;
     const form = new FormData(event.currentTarget);
-    const destination = accounts.find((account) => account.id === form.get("destination"));
+    const destination = propertyAccounts.find((account) => account.id === form.get("destination"));
     const date = String(form.get("date") ?? "");
     const amount = Number(form.get("amount"));
     const reference = String(form.get("reference") ?? "").trim();
@@ -399,7 +443,7 @@ export default function FinancePage() {
     setDraftSaved(false);
   }
   async function saveBatchDraft() {
-    if (!propertyId) { setError("Select a property before saving the batch."); return; }
+    if (!postingAccountLinked) { setError("Select a posting property linked to the account before saving the batch."); return; }
     const { data: auth } = await supabase.auth.getUser();
     if (!auth.user) { setError("Your session has expired. Sign in again before saving this batch."); return; }
     const rows = batchRows.map((row) => ({ ...row, account_id: accountId }));
@@ -424,18 +468,19 @@ export default function FinancePage() {
     const activeRows = batchRows.filter((row) => row.description.trim() || row.reference.trim() || Number(row.amount) > 0);
     if (processing) return;
     if (!selectedAccount?.is_active) { setError("Select an active posting account."); return; }
-    if (!propertyId || activeRows.length === 0) { setError("Enter at least one transaction before processing."); return; }
+    if (!postingAccountLinked) { setError("Select a posting property linked to this account."); return; }
+    if (activeRows.length === 0) { setError("Enter at least one transaction before processing."); return; }
     const invalid = activeRows.find((row) => !row.entry_date || !row.category.trim() || !row.description.trim()
       || !Number.isFinite(Number(row.amount)) || Number(row.amount) <= 0 || Number(row.vat_amount || 0) < 0 || Number(row.vat_amount || 0) > Number(row.amount));
     if (invalid) { setError("Complete every used row. Amount must be above zero and VAT cannot exceed the amount."); return; }
-    if (!window.confirm(`Post ${activeRows.length} cashbook transaction(s) to ${selectedAccount.account_name}?`)) return;
+    if (!window.confirm(`Post ${activeRows.length} cashbook transaction(s) for ${propertyNameFor(propertyId)} to ${selectedAccount.account_name}?`)) return;
     setProcessing(true); setError(""); setMessage("");
     const { data: auth } = await supabase.auth.getUser();
     if (!auth.user) { setError("Sign in again before posting."); setProcessing(false); return; }
     const { error: insertError } = await supabase.from("finance_entries").upsert(activeRows.map((row) => ({
       id: row.id, account_id: selectedAccount.id,
       property_id: propertyId, entry_date: row.entry_date, entry_type: row.entry_type,
-      category: row.category.trim(), description: row.description.trim(), payment_method: selectedAccount.account_kind !== "bank" ? "cash" : row.payment_method,
+      category: row.category.trim(), description: row.description.trim(), gl_account_code: row.gl_account_code || null, payment_method: selectedAccount.account_kind !== "bank" ? "cash" : row.payment_method,
       reference: row.reference.trim() || null, amount: Number(row.amount), vat_amount: Number(row.vat_amount || 0),
       created_by: auth.user.id,
     })), { onConflict: "id", ignoreDuplicates: true });
@@ -449,6 +494,20 @@ export default function FinancePage() {
     }
     setProcessing(false);
   }
+  async function reverseCashbook(entry: FinanceEntry) {
+    if (processing) return;
+    const date = window.prompt("Reversal date (YYYY-MM-DD)", today());
+    const reason = date && window.prompt("Reason for reversing this entry");
+    if (!date || !reason?.trim()) return;
+    setProcessing(true); setError(""); setMessage("");
+    try {
+      const { error: reversalError } = await supabase.rpc("netpos_reverse_cashbook",
+        { original_id: entry.id, posting_day: date, reason: reason.trim() });
+      if (reversalError) setError(reversalError.message);
+      else { await loadEntries(propertyId, true); setMessage("Cashbook entry and ledger journal reversed."); }
+    } finally { setProcessing(false); }
+  }
+
   async function setBankStatus(line: StatementLine, status: MatchStatus) {
     const reference = status === "matched" ? window.prompt("Statement or cash-count reference", line.reference ?? line.entry.reference ?? "") : null;
     if (status === "matched" && !reference?.trim()) return;
@@ -456,27 +515,27 @@ export default function FinancePage() {
       ? { destination_bank_status: status, destination_bank_reference: reference?.trim() || null }
       : { bank_status: status, bank_reference: reference?.trim() || null };
     const { data, error: updateError } = await supabase.from("finance_entries")
-      .update(fields).eq("id", line.entry.id).eq("property_id", propertyId).select("id").maybeSingle();
+      .update(fields).eq("id", line.entry.id).eq("property_id", line.entry.property_id).select("id").maybeSingle();
     if (updateError || !data) setError(updateError?.message ?? "The statement line could not be updated.");
     else setEntries((current) => current.map((entry) => entry.id === data.id ? { ...entry, ...fields } : entry));
   }
 
   function previewAccountStatement(propertyName: string) {
-    if (!selectedAccount) return;
+    if (!selectedAccount?.full_ledger_access) return;
     const account = escapeHtml(selectedAccount.account_name);
     const rows = accountStatement.lines.map((line) =>
-      `<tr><td>${displayDate(line.entry.entry_date)}</td><td>${escapeHtml(line.entry.description)}</td><td>${escapeHtml(line.reference ?? line.entry.reference ?? "")}</td><td>${escapeHtml(line.status)}</td><td class="right">${money(line.signedAmount)}</td><td class="right">${money(line.runningBalance)}</td></tr>`
+      `<tr><td>${displayDate(line.entry.entry_date)}</td><td>${escapeHtml(line.entry.description)}</td><td>${escapeHtml(propertyNameFor(line.entry.property_id))}</td><td>${escapeHtml(line.reference ?? line.entry.reference ?? "")}</td><td>${escapeHtml(line.status)}</td><td class="right">${money(line.signedAmount)}</td><td class="right">${money(line.runningBalance)}</td></tr>`
     ).join("");
     const body = `<div class="document-header"><div class="property-name">${escapeHtml(propertyName)}</div><div class="document-title"><h1>ACCOUNT STATEMENT</h1><div>${account} · ${displayDate(periodStart)} to ${displayDate(periodEnd)}</div></div></div>
       <div class="section">${documentRow("Opening book balance", money(accountStatement.openingBalance))}${documentRow("Money in", money(accountStatement.moneyIn))}${documentRow("Money out", money(accountStatement.moneyOut))}${documentRow("Closing book balance", money(accountStatement.closingBalance), true)}</div>
-      <div class="section"><table><thead><tr><th>Date</th><th>Description</th><th>Reference</th><th>Match</th><th>Movement</th><th>Book balance</th></tr></thead><tbody>${rows || '<tr><td colspan="6">No movements for this period.</td></tr>'}</tbody></table></div>`;
+      <div class="section"><table><thead><tr><th>Date</th><th>Description</th><th>Property</th><th>Reference</th><th>Match</th><th>Movement</th><th>Book balance</th></tr></thead><tbody>${rows || '<tr><td colspan="7">No movements for this period.</td></tr>'}</tbody></table></div>`;
     openPrintPreview({ title: `${propertyName} - ${selectedAccount.account_name} statement`, body, orientation: "landscape" });
   }
 
   function previewFinanceReport() {
-    const propertyName = properties.find((property) => property.id === propertyId)?.name ?? "Property";
+    const propertyName = activeTab === "cashbook" && selectedAccount ? selectedAccount.account_name : properties.find((property) => property.id === propertyId)?.name ?? "Property";
     if (activeTab === "account-statement" || activeTab === "reconciliation") {
-      previewAccountStatement(propertyName);
+      previewAccountStatement(linkedPropertyIds.length > 1 ? "All linked properties" : properties.find((property) => property.id === linkedPropertyIds[0])?.name ?? selectedAccount?.bank_name ?? "Account");
       return;
     }
     const reportTitle = activeTab === "vat" ? "VAT REPORT" : activeTab === "payouts" ? "PAYOUTS REPORT"
@@ -522,16 +581,21 @@ export default function FinancePage() {
   return <main style={page}><section style={shell}>
     <header style={header}><div><div style={eyebrow}>FINANCE CONTROL</div><h1 style={title}>{activeSection.label}</h1>
       <p style={subtitle}>{activeSection.hint}</p></div>
-      <div style={headerControls}><select value={propertyId} onChange={(e) => changeProperty(e.target.value)} style={propertySelect} aria-label="Property" disabled={loading || processing}>
-        {!propertyId && <option value="" disabled>Select property</option>}
-        {properties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}</select>
-        {activeTab !== "cash-overview" && activeTab !== "bank-cash" && <label style={dateLabel}>Account<select value={selectedAccount?.id ?? ""} onChange={(event) => changeAccount(event.target.value)} style={propertySelect} disabled={!propertyId || loading || processing}>
+      <div style={headerControls}>
+        {accountFirst && <label style={dateLabel}>Account<select value={selectedAccount?.id ?? ""} onChange={(event) => changeAccount(event.target.value)} style={propertySelect} disabled={loading || processing}>
           <option value="" disabled>Select account</option>
-          {accounts.map((account) => <option key={account.id} value={account.id}>{account.account_name}{account.is_active ? "" : " (Inactive)"}</option>)}
+          {accounts.filter((account) => account.account_kind === "bank" || propertyAccounts.includes(account)).map((account) => <option key={account.id} value={account.id}>{account.account_name}{account.account_kind !== "bank" ? ` · ${properties.find((property) => property.id === accountLinks.find((link) => link.account_id === account.id)?.property_id)?.name ?? "Property cash"}` : ""}{account.is_active ? "" : " (Inactive)"}</option>)}
         </select></label>}
+        {(activeTab !== "reconciliation" || selectedAccount?.account_kind !== "bank") && <label style={dateLabel}>{accountFirst ? "Posting property" : "Property"}
+          <select value={propertyId} onChange={(event) => void changeProperty(event.target.value)} style={propertySelect} disabled={loading || processing || (activeTab === "cashbook" && !selectedAccount)}>
+            <option value="" disabled>Select property</option>
+            {properties.filter((property) => activeTab !== "cashbook" || property.id === propertyId || linkedPropertyIds.includes(property.id))
+              .map((property) => <option key={property.id} value={property.id} disabled={activeTab === "cashbook" && !linkedPropertyIds.includes(property.id)}>{property.name}</option>)}
+          </select>
+        </label>}
         {activeTab !== "bank-cash" && <label style={dateLabel}>From<input type="date" value={periodStart} max={periodEnd} onChange={(event) => setPeriodStart(event.target.value)} style={dateInput} /></label>}
         {activeTab !== "bank-cash" && <label style={dateLabel}>To<input type="date" value={periodEnd} min={periodStart} onChange={(event) => setPeriodEnd(event.target.value)} style={dateInput} /></label>}
-        {activeTab !== "cash-overview" && activeTab !== "bank-cash" && <button style={previewButton} onClick={previewFinanceReport} disabled={!propertyId || loading || ((activeTab === "account-statement" || activeTab === "reconciliation") && !selectedAccount)}>PDF Preview</button>}</div>
+        {activeTab !== "cash-overview" && activeTab !== "bank-cash" && activeTab !== "general-ledger" && <button style={previewButton} onClick={previewFinanceReport} disabled={loading || (accountFirst ? !selectedAccount || (activeTab !== "cashbook" && !selectedAccount.full_ledger_access) : !propertyId)}>PDF Preview</button>}</div>
     </header>
 
     <div style={financeWorkspace}>
@@ -544,10 +608,10 @@ export default function FinancePage() {
         </button>)}
       </nav>
 
-      {loading ? <div role="status">Loading finance data…</div> : !propertyId ? (
+      {loading ? <div role="status">Loading finance data…</div> : !propertyId && !accountFirst && activeTab !== "cash-overview" ? (
         <div style={panel}>{error || "Select a property to open Finance."}</div>
       ) : <div style={financePageContent}>
-        {activeTab !== "account-statement" && activeTab !== "reconciliation" && activeTab !== "cash-overview" && activeTab !== "bank-cash" && <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
+        {activeTab !== "account-statement" && activeTab !== "reconciliation" && activeTab !== "cash-overview" && activeTab !== "bank-cash" && activeTab !== "general-ledger" && <div style={summaryGrid}><Metric label="Income" value={money(totals.income)} tone="green" />
           <Metric label="Expenses & Payouts" value={money(totals.expenses)} tone="red" />
           <Metric label="Net Cashbook" value={money(totals.balance)} tone={totals.balance >= 0 ? "blue" : "red"} />
           <Metric label="VAT Payable" value={money(totals.vatDue)} tone="silver" /></div>}
@@ -593,9 +657,16 @@ export default function FinancePage() {
           <button type="button" style={secondaryButton} onClick={() => selectFinanceSection("income-statement")}>View income statement</button>
         </section>}
 
+        {activeTab === "general-ledger" && propertyId && <GeneralLedger key={propertyId} propertyId={propertyId}
+          currency={properties.find((property) => property.id === propertyId)?.currency_code ?? "NAD"} from={periodStart} through={periodEnd} onChartChange={reloadBooks} />}
+        {activeTab === "reconciliation" && selectedAccount?.account_kind === "bank" && selectedAccount.full_ledger_access && (
+          <BankReconciliation key={selectedAccount.id} accountId={selectedAccount.id} currency={selectedAccount.currency_code}
+            entries={entries} properties={properties.filter((property) => linkedPropertyIds.includes(property.id))} reloadBooks={reloadBooks} />
+        )}
         {activeTab === "cashbook" && <>
       <div style={panel}>
         {selectedAccount ? <strong>Posting account · {selectedAccount.account_name}</strong> : "Select an account before posting."}
+        {selectedAccount && !postingAccountLinked && <p style={panelText}>Choose a linked posting property to process or save a batch.</p>}
         {" "}<button type="button" style={secondaryButton} onClick={() => selectFinanceSection("account-statement")}>Accounts &amp; transfers</button>
         {" "}<button type="button" style={secondaryButton} onClick={() => selectFinanceSection("bank-cash")}>Bank Cash</button>
       </div>
@@ -604,10 +675,10 @@ export default function FinancePage() {
         <div style={batchActions}><button style={secondaryButton} onClick={addBatchRow}>+ Add Row</button>
           <button style={secondaryButton} onClick={saveBatchDraft}>Save Batch</button>
           <button style={clearButton} onClick={clearBatch}>Clear</button>
-          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active}>{processing ? "Processing..." : "Process Batch"}</button></div></div>
+          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active || !postingAccountLinked}>{processing ? "Processing..." : "Process Batch"}</button></div></div>
         <div style={batchTableWrap}><table style={{ ...table, minWidth: 1120 }}><thead><tr>
           <th style={rowNumberHead}>#</th><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Reference</th><th style={wideTh}>Description</th>
-          <th style={th}>Account / Category</th><th style={th}>Method</th><th style={amountTh}>Amount</th><th style={amountTh}>VAT</th><th style={actionTh}> </th>
+          <th style={th}>Category</th><th style={th}>Ledger account</th><th style={th}>Method</th><th style={amountTh}>Amount</th><th style={amountTh}>VAT</th><th style={actionTh}> </th>
         </tr></thead><tbody>{batchRows.map((row, index) => <tr key={row.id}>
           <td style={rowNumberCell}>{index + 1}</td>
           <td style={batchTd}><input type="date" value={row.entry_date} onChange={(e) => updateRow(row.id, "entry_date", e.target.value)} style={gridInput} /></td>
@@ -615,6 +686,11 @@ export default function FinancePage() {
           <td style={batchTd}><input value={row.reference} onChange={(e) => updateRow(row.id, "reference", e.target.value)} placeholder="Reference" style={gridInput} /></td>
           <td style={batchTd}><input value={row.description} onChange={(e) => updateRow(row.id, "description", e.target.value)} placeholder="Transaction description" style={gridInput} /></td>
           <td style={batchTd}><input value={row.category} list="finance-account-categories" onChange={(e) => updateRow(row.id, "category", e.target.value)} placeholder="Select account" style={gridInput} /></td>
+          <td style={batchTd}><select aria-label={`Ledger account, row ${index + 1}`} value={row.gl_account_code ?? ""} onChange={(event) => updateRow(row.id, "gl_account_code", event.target.value)} style={gridInput}>
+            <option value="">Default · {row.entry_type === "income" ? "Other receipts" : "Other expenses"}</option>
+            {row.gl_account_code && !postingCodes.some((item) => item.code === row.gl_account_code) && <option value={row.gl_account_code} disabled>{row.gl_account_code} (inactive)</option>}
+            {postingCodes.map((item) => <option value={item.code} key={item.code}>{item.code} · {item.name}</option>)}
+          </select></td>
           <td style={batchTd}><select value={selectedAccount && selectedAccount.account_kind !== "bank" ? "cash" : row.payment_method} disabled={Boolean(selectedAccount && selectedAccount.account_kind !== "bank")} onChange={(e) => updateRow(row.id, "payment_method", e.target.value)} style={gridInput}><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option><option value="account">Account</option></select></td>
           <td style={batchTd}><input type="number" min="0.01" step="0.01" value={row.amount} onChange={(e) => updateRow(row.id, "amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
           <td style={batchTd}><input type="number" min="0" step="0.01" value={row.vat_amount} onChange={(e) => updateRow(row.id, "vat_amount", e.target.value)} placeholder="0.00" style={moneyInput} /></td>
@@ -627,9 +703,9 @@ export default function FinancePage() {
         <div><strong style={saveBarTitle}>{draftSaved ? "Draft saved" : "Cashbook batch not saved"}</strong>
           <span style={saveBarHint}>{draftSaved ? "Saved securely until it is processed." : "Save your work before leaving this page."}</span></div>
         <div style={batchActions}><button style={secondaryButton} onClick={saveBatchDraft}>Save Draft</button>
-          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active}>{processing ? "Processing..." : "Process Batch"}</button></div>
+          <button style={processButton} onClick={processBatch} disabled={processing || !selectedAccount?.is_active || !postingAccountLinked}>{processing ? "Processing..." : "Process Batch"}</button></div>
       </div>
-      <HistoryPanel title="Posted Cashbook Entries" description={selectedAccount ? `Posted to ${selectedAccount.account_name} in the selected period.` : "Processed transactions for the selected period."} entries={selectedAccount ? operatingEntries.filter((entry) => entry.account_id === selectedAccount.id) : operatingEntries} loading={loading} />
+      <HistoryPanel title="Posted Cashbook Entries" description={selectedAccount ? `Posted to ${selectedAccount.account_name} in the selected period.` : "Processed transactions for the selected period."} entries={selectedAccount ? operatingEntries.filter((entry) => entry.account_id === selectedAccount.id) : operatingEntries} loading={loading} propertyNameFor={propertyNameFor} onReverse={processing ? undefined : reverseCashbook} />
     </>}
 
         {activeTab === "vat" && <section style={panel}><div style={panelHeading}><div><h2 style={panelTitle}>VAT Summary</h2><p style={panelText}>Based on processed cashbook entries.</p></div></div>
@@ -637,7 +713,7 @@ export default function FinancePage() {
         <Metric label="VAT payable / (credit)" value={money(totals.vatDue)} tone={totals.vatDue >= 0 ? "red" : "green"} /></div>
       <p style={note}>Management summary only. Confirm tax periods and supporting invoices before filing a VAT return.</p></section>}
 
-        {activeTab === "account-statement" && <section style={panel}>
+        {activeTab === "account-statement" && propertyId && <section style={panel}>
           <details>
             <summary style={panelTitle}>Add account</summary>
             <form onSubmit={addAccount} style={accountForm}>
@@ -654,21 +730,38 @@ export default function FinancePage() {
           </details>
         </section>}
 
-        {(activeTab === "account-statement" || activeTab === "reconciliation") && (
-          !selectedAccount ? <section style={panel}>Select an account to view its movements.</section> : <>
+        {activeTab === "account-statement" && selectedAccount?.account_kind === "bank" && selectedAccount.is_active && selectedAccount.full_ledger_access && (
+          <section style={panel}>
+            <h2 style={panelTitle}>Linked properties</h2>
+            <p style={panelText}>{properties.filter((property) => linkedPropertyIds.includes(property.id)).map((property) => property.name).join(", ") || "No active linked properties"}</p>
+            {properties.some((property) => property.currency_code === selectedAccount.currency_code && !linkedPropertyIds.includes(property.id)) && (
+              <form onSubmit={linkAccount} style={accountForm} key={selectedAccount.id}>
+                <label style={dateLabel}>Property to link<select name="property" defaultValue="" required style={gridInput}>
+                  <option value="" disabled>Select property</option>
+                  {properties.filter((property) => property.currency_code === selectedAccount.currency_code && !linkedPropertyIds.includes(property.id))
+                    .map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+                </select></label>
+                <button style={processButton} disabled={processing}>Link property</button>
+              </form>
+            )}
+          </section>
+        )}
+
+        {(activeTab === "account-statement" || (activeTab === "reconciliation" && (selectedAccount?.account_kind !== "bank" || !selectedAccount.full_ledger_access))) && (
+          !selectedAccount ? <section style={panel}>Select an account to view its movements.</section> : !selectedAccount.full_ledger_access ? <section style={panel}>Full account balances and reconciliation require finance access to every linked property.</section> : <>
             <div style={summaryGrid}>
               <Metric label="Opening book balance" value={money(accountStatement.openingBalance)} tone="silver" />
               <Metric label="Money in" value={money(accountStatement.moneyIn)} tone="green" />
               <Metric label="Money out" value={money(accountStatement.moneyOut)} tone="blue" />
               <Metric label="Closing book balance" value={money(accountStatement.closingBalance)} tone="silver" />
             </div>
-            {activeTab === "account-statement" && selectedAccount.is_active && accounts.some((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code) &&
+            {activeTab === "account-statement" && postingAccountLinked && selectedAccount.is_active && propertyAccounts.some((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code) &&
             <section style={panel}>
               <h2 style={panelTitle}>Transfer from {selectedAccount.account_name}</h2>
               <form onSubmit={postTransfer} style={accountForm} key={selectedAccount.id}>
                 <label style={dateLabel}>To account<select name="destination" defaultValue="" required style={gridInput}>
                   <option value="" disabled>Select destination</option>
-                  {accounts.filter((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code)
+                  {propertyAccounts.filter((account) => account.id !== selectedAccount.id && account.is_active && account.currency_code === selectedAccount.currency_code)
                     .map((account) => <option key={account.id} value={account.id}>{account.account_name}</option>)}
                 </select></label>
                 <label style={dateLabel}>Date<input name="date" type="date" required defaultValue={today()} style={gridInput} /></label>
@@ -687,12 +780,13 @@ export default function FinancePage() {
               <div style={panelHeading}><div><h2 style={panelTitle}>{selectedAccount.account_name} movements</h2>
                 <p style={panelText}>{selectedAccount.account_kind !== "bank" ? "Compare this ledger with the cash count and vouchers." : "Compare this ledger with the statement supplied by your bank."}</p></div></div>
               <div style={historyWrap}><table style={table}><thead><tr>
-                <th style={th}>Date</th><th style={th}>Details</th><th style={th}>Reference</th>
+                <th style={th}>Date</th><th style={th}>Details</th><th style={th}>Property</th><th style={th}>Reference</th>
                 <th style={amountTh}>Movement</th><th style={amountTh}>Book balance</th><th style={th}>Match status</th>
               </tr></thead><tbody>
-                {accountStatement.lines.length === 0 && <tr><td style={emptyCell} colSpan={6}>No account movements for this period.</td></tr>}
+                {accountStatement.lines.length === 0 && <tr><td style={emptyCell} colSpan={7}>No account movements for this period.</td></tr>}
                 {accountStatement.lines.map((line) => <tr key={line.entry.id}>
                   <td style={td}>{displayDate(line.entry.entry_date)}</td><td style={td}>{line.entry.description}</td>
+                  <td style={td}>{propertyNameFor(line.entry.property_id)}</td>
                   <td style={td}>{line.reference ?? line.entry.reference ?? "—"}</td>
                   <td style={amountTd}>{money(line.signedAmount)}</td><td style={amountTd}>{money(line.runningBalance)}</td>
                   <td style={td}>{activeTab === "reconciliation" && !line.entry.guestCash ? (
@@ -735,12 +829,12 @@ function StatementRow({ label, detail, value, total = false }:{ label:string; de
   return <div style={{ ...statementRow, ...(total ? statementTotalRow : {}) }}><div><strong>{label}</strong>{detail && <div style={muted}>{detail}</div>}</div><strong>{money(value)}</strong></div>;
 }
 
-function HistoryPanel({ title, description, entries, loading }:{ title:string; description:string; entries:FinanceEntry[]; loading:boolean }) {
+function HistoryPanel({ title, description, entries, loading, propertyNameFor, onReverse }:{ title:string; description:string; entries:FinanceEntry[]; loading:boolean; propertyNameFor?: (id: string) => string; onReverse?: (entry: FinanceEntry) => void }) {
   return <section style={{ ...panel, marginTop: 12 }}><div style={panelHeading}><div><h2 style={panelTitle}>{title}</h2><p style={panelText}>{description}</p></div><span style={countBadge}>{entries.length} entries</span></div>
-    <div style={historyWrap}><table style={table}><thead><tr><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Description</th><th style={th}>Method</th><th style={th}>Reference</th><th style={th}>VAT</th><th style={amountTh}>Amount</th></tr></thead>
-      <tbody>{loading ? <tr><td colSpan={8} style={emptyCell}>Loading finance entries...</td></tr> : entries.length === 0 ? <tr><td colSpan={8} style={emptyCell}>No processed entries for this property.</td></tr> : entries.map((entry) => <tr key={entry.id}>
+    <div style={historyWrap}><table style={table}><thead><tr><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Description</th>{propertyNameFor && <th style={th}>Property</th>}<th style={th}>Method</th><th style={th}>Reference</th><th style={th}>VAT</th><th style={amountTh}>Amount</th></tr></thead>
+      <tbody>{loading ? <tr><td colSpan={propertyNameFor ? 8 : 7} style={emptyCell}>Loading finance entries...</td></tr> : entries.length === 0 ? <tr><td colSpan={propertyNameFor ? 8 : 7} style={emptyCell}>No processed entries for this selection.</td></tr> : entries.map((entry) => <tr key={entry.id}>
         <td style={td}>{displayDate(entry.entry_date)}</td><td style={td}><span style={typeBadge(entry.entry_type)}>{entry.entry_type}</span></td>
-        <td style={td}><strong>{entry.description}</strong><div style={muted}>{entry.category}</div></td><td style={td}>{entry.payment_method.toUpperCase()}</td>
+        <td style={td}><strong>{entry.description}</strong><div style={muted}>{entry.category}</div>{onReverse && !entry.reversal_of && !entries.some((item) => item.reversal_of === entry.id) && <button type="button" style={secondaryButton} onClick={() => onReverse(entry)}>Reverse</button>}</td>{propertyNameFor && <td style={td}>{propertyNameFor(entry.property_id)}</td>}<td style={td}>{entry.payment_method.toUpperCase()}</td>
         <td style={td}>{entry.reference || "—"}</td><td style={td}>{money(entry.vat_amount)}</td><td style={{ ...td, textAlign:"right", fontWeight:800, color:entry.entry_type === "income" ? "#0D5598" : "#0D5598" }}>{entry.entry_type === "income" ? "+" : "−"}{money(entry.amount)}</td>
       </tr>)}</tbody></table></div></section>;
 }

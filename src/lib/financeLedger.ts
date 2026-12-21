@@ -31,6 +31,7 @@ export type FinanceEntry = {
   destination_bank_status: MatchStatus;
   destination_bank_reference: string | null;
   guestCash?: boolean;
+  reversal_of?: string | null;
 };
 
 export function buildAccountStatement(

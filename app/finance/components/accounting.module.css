@@ -1,0 +1,19 @@
+.panel { background: white; border: 1px solid #cad9e6; border-radius: 12px; padding: 18px; margin-bottom: 12px; }
+.panel h2 { font-size: 18px; margin: 0 0 12px; }
+.panel h3 { font-size: 15px; margin: 16px 0 8px; }
+.fields { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 10px 0; }
+.fields label, .panel label { display: inline-flex; flex-direction: column; gap: 4px; font-weight: 600; font-size: 13px; }
+.panel :is(input,select,button) { font: inherit; font-size: 13px; min-height: 34px; padding: 5px 8px; border: 1px solid #aebfd0; border-radius: 6px; background: white; color: #173650; }
+.panel button { cursor: pointer; color: #064c76; font-weight: 700; }
+.panel button:disabled { opacity: .5; cursor: default; }
+.panel button.primary { background: #105b92; border-color: #105b92; color: white; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 8px; margin-block: 12px; }
+.metrics div { border-radius: 8px; background: #edf5fc; padding: 10px; font-size: 13px; }
+.metrics strong { display: block; font-size: 18px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+.panel table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.panel th, .panel td { text-align: left; padding: 8px; border-bottom: 1px solid #dce7ef; }
+.panel th { background: #edf5fc; color: #264c69; }
+.panel td.number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.error { color: #95272b; background: #fff3f2; padding: 8px; border-radius: 6px; }
+.note { color: #41596f; font-size: 13px; }
