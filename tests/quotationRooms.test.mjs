@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { getQuotationRooms, quotationTotals, hasDuplicateRooms } from '../src/lib/quotationRooms.ts';
+const base = { room_type_id: 'standard', room_id: 'room1', rate_plan_id: 'standard-plan', adults: 1, children: 0, nightly_rate: 450 };
+const group = [base, { ...base, room_id: 'room2', adults: 2, nightly_rate: 550 }, { ...base, room_id: 'room3' }];
+assert.deepEqual(quotationTotals(group, 2, 0, 15), { nightlyRate: 1450, gross: 2900, discount: 0, total: 2900, vat: 378.26, adults: 4, children: 0 });
+assert.deepEqual(quotationTotals(group, 2, 200, 15), { nightlyRate: 1450, gross: 2900, discount: 200, total: 2700, vat: 352.17, adults: 4, children: 0 });
+assert.equal(hasDuplicateRooms(group), false);
+assert.equal(hasDuplicateRooms([base, base]), true);
+assert.equal(hasDuplicateRooms([{room_id:null},{room_id:null}]), false);
+assert.equal(getQuotationRooms(base).length, 1);
+assert.equal(getQuotationRooms({ ...base, room_lines:group }).length, 3);
+assert.equal(quotationTotals(group, 2, 10000, 15).total, 0);
+console.log('All quotation room tests passed');
