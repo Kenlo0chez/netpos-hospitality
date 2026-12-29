@@ -18,9 +18,13 @@ import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/
 // TYPES
 // =========================================================
 
+type CheckoutMode = "off" | "scheduled" | "settled_due";
+
 type Property = {
   id: string;
   name: string;
+  automatic_checkout_mode: CheckoutMode;
+  checkout_time: string;
 };
 
 type Guest = {
@@ -68,6 +72,9 @@ type Reservation = {
 
   checked_in_at: string | null;
   checked_out_at: string | null;
+  scheduled_checkout_date: string | null;
+  automatic_checkout_hold: boolean;
+  automatic_checkout_at: string | null;
 
   guests: Guest | null;
 
@@ -110,6 +117,19 @@ export default function FrontDeskPage() {
 
   const [loading, setLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState("");
+  const [checkoutMode, setCheckoutMode] = useState<CheckoutMode>("off");
+  const [checkoutTime, setCheckoutTime] = useState("10:00");
+  const [checkoutStayId, setCheckoutStayId] = useState("");
+  const [bulkHousekeeping, setBulkHousekeeping] = useState(true);
+
+  const checkoutProperty = properties.find((property) => property.id === propertyId);
+
+  useEffect(() => {
+    setCheckoutMode(checkoutProperty?.automatic_checkout_mode ?? "off");
+    setCheckoutTime((checkoutProperty?.checkout_time ?? "10:00").slice(0, 5));
+    setCheckoutStayId("");
+    setBulkHousekeeping(true);
+  }, [checkoutProperty?.id, checkoutProperty?.automatic_checkout_mode, checkoutProperty?.checkout_time]);
 
   const [message, setMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -177,7 +197,7 @@ export default function FrontDeskPage() {
     try {
       const { data, error } = await supabase
         .from("properties")
-        .select("id,name")
+        .select("id,name,automatic_checkout_mode,checkout_time")
         .eq("is_active", true)
         .order("name");
 
@@ -244,6 +264,9 @@ export default function FrontDeskPage() {
           deposit_required,
           checked_in_at,
           checked_out_at,
+          scheduled_checkout_date,
+          automatic_checkout_hold,
+          automatic_checkout_at,
           guests (
             first_name,
             last_name,
@@ -497,6 +520,141 @@ export default function FrontDeskPage() {
     () => inHouse.filter((reservation) => reservation.departure_date === today),
     [inHouse, today]
   );
+
+  const checkoutStays = useMemo(
+    () => reservations.filter((reservation) => reservation.property_id === propertyId && isOpenStay(reservation) && reservation.arrival_date <= today),
+    [reservations, propertyId, today]
+  );
+  const checkoutStay = checkoutStays.find((reservation) => reservation.id === checkoutStayId);
+  const scheduledCount = checkoutStays.filter((reservation) =>
+    !reservation.automatic_checkout_hold && reservation.scheduled_checkout_date === reservation.departure_date
+  ).length;
+
+  async function saveCheckoutSettings() {
+    if (!checkoutProperty || updatingId) return;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(checkoutTime)) {
+      setErrorMessage("Choose a valid checkout time.");
+      return;
+    }
+    if (checkoutMode === "settled_due" && !window.confirm(
+      "Automatically check out all fully settled guests due to leave today at the configured time?\n\nOnly enable this if staff check late departures, place holds or extend stays before checkout time. Payment alone does not confirm that a guest has left."
+    )) return;
+    setUpdatingId("checkout-settings");
+    setMessage("");
+    setErrorMessage("");
+    try {
+      const { data, error } = await supabase.from("properties").update({
+        automatic_checkout_mode: checkoutMode,
+        checkout_time: checkoutTime + ":00",
+      }).eq("id", checkoutProperty.id).select("id,name,automatic_checkout_mode,checkout_time").single();
+      if (error || !data) throw new Error(error?.message ?? "Settings not saved.");
+      const next = data as Property;
+      setProperties((current) => current.map((property) => property.id === next.id ? next : property));
+      setMessage("Automatic checkout settings saved for " + checkoutProperty.name + ".");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not save checkout settings.");
+    } finally {
+      setUpdatingId("");
+    }
+  }
+
+  async function changeScheduledCheckout(action: "schedule" | "cancel" | "hold" | "resume") {
+    if (!checkoutStay || !checkoutProperty || updatingId) return;
+    const reservation = checkoutStay;
+    const guest = getGuestName(reservation);
+    if (action === "schedule" && !window.confirm(
+      "Schedule automatic checkout for " + guest + " on " + formatShortDate(reservation.departure_date) +
+      "?\n\nConfirm the expected departure. If the checkout time has passed and the balance is settled, checkout may occur within five minutes. Place a hold or extend the reservation if the guest stays longer."
+    )) return;
+    if (action === "resume" && !window.confirm(
+      "Remove the automatic checkout hold for " + guest + "? If eligible, this stay may check out within five minutes."
+    )) return;
+    const changes = action === "schedule"
+      ? { scheduled_checkout_date: reservation.departure_date, automatic_checkout_hold: false }
+      : action === "cancel"
+        ? { scheduled_checkout_date: null }
+        : { automatic_checkout_hold: action === "hold" };
+    setUpdatingId("checkout-schedule");
+    setMessage("");
+    setErrorMessage("");
+    try {
+      const { data, error } = await supabase.from("reservations").update(changes)
+        .eq("id", reservation.id).eq("property_id", checkoutProperty.id)
+        .eq("departure_date", reservation.departure_date).eq("status", "checked_in").is("checked_out_at", null)
+        .select("id");
+      if (error) throw new Error(error.message);
+      if (!data?.length) throw new Error("This stay changed. Refresh and check its latest status.");
+      await loadFrontDesk(checkoutProperty.id);
+      setMessage(action === "schedule" ? "Departure scheduled. Automatic checkout requires a settled balance." :
+        action === "hold" ? "Automatic checkout is on hold." :
+        action === "resume" ? "Checkout hold removed." : "Departure schedule removed.");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not update checkout schedule.");
+    } finally {
+      setUpdatingId("");
+    }
+  }
+
+  async function bulkCheckoutOverdue() {
+    if (!checkoutProperty || updatingId) return;
+    const candidates = overdueStays.filter((reservation) => reservation.property_id === checkoutProperty.id);
+    if (!candidates.length) return;
+    const outstanding = candidates.reduce((sum, reservation) => sum + balanceForReservation(reservation), 0);
+    if (!window.confirm(
+      "Check out " + candidates.length + " overdue reservations at " + checkoutProperty.name + "?\n\n" +
+      "Confirm all these guests have physically departed. N$" + outstanding.toFixed(2) +
+      " in outstanding balances will remain collectible. No payments or invoices will be changed. " +
+      (bulkHousekeeping ? "Vacant affected rooms will be sent to housekeeping." : "Existing housekeeping statuses will be preserved.")
+    )) return;
+    setUpdatingId("checkout-bulk");
+    setMessage("");
+    setErrorMessage("");
+    const completed = new Set<string>();
+    let failure = "";
+    try {
+      for (let start = 0; start < candidates.length; start += 100) {
+        const ids = candidates.slice(start, start + 100).map((reservation) => reservation.id);
+        const { data, error } = await supabase.from("reservations").update({
+          status: "checked_out",
+          checked_out_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }).eq("property_id", checkoutProperty.id).eq("status", "checked_in")
+          .is("checked_out_at", null).lt("departure_date", today).in("id", ids).select("id");
+        if (error) throw new Error(error.message);
+        for (const row of data ?? []) completed.add(row.id);
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error.message : "Checkout failed.";
+    }
+    if (bulkHousekeeping && completed.size) {
+      try {
+        const affected = [...new Set(candidates.filter((reservation) => completed.has(reservation.id))
+          .flatMap((reservation) => reservation.reservation_rooms.map((item) => item.room_id))
+          .filter((id): id is string => Boolean(id)))];
+        for (let start = 0; start < affected.length; start += 100) {
+          const roomIds = affected.slice(start, start + 100);
+          const open = await supabase.from("reservation_rooms")
+            .select("room_id,reservations!inner(status,checked_out_at)")
+            .in("room_id", roomIds).eq("reservations.status", "checked_in").is("reservations.checked_out_at", null);
+          if (open.error) throw new Error(open.error.message);
+          const occupied = new Set((open.data ?? []).map((row) => row.room_id));
+          const vacant = roomIds.filter((id) => !occupied.has(id));
+          if (vacant.length) {
+            const result = await supabase.from("rooms").update({ housekeeping_status: "dirty" })
+              .eq("property_id", checkoutProperty.id).eq("operational_status", "active").in("id", vacant);
+            if (result.error) throw new Error(result.error.message);
+          }
+        }
+      } catch (error) {
+        failure += (failure ? " " : "") + "Housekeeping needs review: " + (error instanceof Error ? error.message : "Update failed.");
+      }
+    }
+    await loadFrontDesk(checkoutProperty.id);
+    setMessage(completed.size + " of " + candidates.length + " overdue reservations checked out. Outstanding balances were retained." +
+      (completed.size !== candidates.length ? " Review any remaining records." : ""));
+    if (failure) setErrorMessage(failure);
+    setUpdatingId("");
+  }
 
   const outstandingReservations =
     useMemo(() => {
@@ -994,6 +1152,7 @@ export default function FrontDeskPage() {
 
             <select
               value={propertyId}
+              disabled={Boolean(updatingId)}
               onChange={(event) =>
                 changeProperty(
                   event.target.value
@@ -1298,7 +1457,18 @@ export default function FrontDeskPage() {
 
             {overdueStays.length > 0 && (
               <Panel title="Overdue Check-outs" count={overdueStays.length}
-                subtitle="Confirm departure or extend the reservation" accent="warning">
+                subtitle="Confirm departure or extend the reservation" accent="warning"
+                headerAction={checkoutProperty ? (
+                  <button type="button" style={smallHeaderButton} disabled={Boolean(updatingId)}
+                    onClick={bulkCheckoutOverdue}>Check Out All Overdue</button>
+                ) : undefined}>
+                {checkoutProperty && (
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 14px", fontSize: 12 }}>
+                    <input type="checkbox" checked={bulkHousekeeping} disabled={Boolean(updatingId)}
+                      onChange={(event) => setBulkHousekeeping(event.target.checked)} />
+                    Send vacant rooms to housekeeping (untick for historical corrections)
+                  </label>
+                )}
                 {overdueStays.map((reservation) => (
                   <GuestRow key={reservation.id} reservation={reservation}
                     balance={balanceForReservation(reservation)}
@@ -1316,6 +1486,81 @@ export default function FrontDeskPage() {
           ================================================= */}
 
           <div style={rightColumn}>
+            {checkoutProperty && (
+              <Panel title="Automatic Checkout" count={scheduledCount}
+                subtitle={checkoutProperty.automatic_checkout_mode === "off" ? "Disabled" :
+                  (checkoutProperty.automatic_checkout_mode === "scheduled" ? "Scheduled departures only" : "All settled departures due today") +
+                  " · " + checkoutProperty.checkout_time.slice(0, 5) + " Namibia time"}
+                accent="blue">
+                <div style={{ padding: 12, display: "grid", gap: 10 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "end" }}>
+                    <label style={{ flex: "1 1 180px", display: "grid", gap: 4, fontSize: 12 }}>
+                      Checkout mode
+                      <select value={checkoutMode} style={{ ...propertySelect, width: "100%" }}
+                        disabled={Boolean(updatingId)}
+                        onChange={(event) => setCheckoutMode(event.target.value as CheckoutMode)}>
+                        <option value="off">Off</option>
+                        <option value="scheduled">Scheduled departures only</option>
+                        <option value="settled_due">All settled departures due today</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                      Time
+                      <input type="time" value={checkoutTime} style={{ ...propertySelect, width: 108 }}
+                        disabled={Boolean(updatingId)} onChange={(event) => setCheckoutTime(event.target.value)} />
+                    </label>
+                    <button type="button" style={smallHeaderButton} disabled={Boolean(updatingId) ||
+                      (checkoutMode === checkoutProperty.automatic_checkout_mode && checkoutTime === checkoutProperty.checkout_time.slice(0, 5))}
+                      onClick={saveCheckoutSettings}>Save</button>
+                  </div>
+                  <div style={{ fontSize: 12, color: "#536E83", lineHeight: 1.45 }}>
+                    Runs every 5 minutes, even when the front desk is closed. Fully settled, due stays only. Hold late departures or extend their booking; unpaid stays remain for review.
+                  </div>
+                  {checkoutStays.length > 0 && (
+                    <>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        Manage an in-house or overdue stay
+                        <select value={checkoutStayId} style={{ ...propertySelect, width: "100%" }}
+                          disabled={Boolean(updatingId)} onChange={(event) => setCheckoutStayId(event.target.value)}>
+                          <option value="">Select a stay...</option>
+                          {checkoutStays.map((reservation) => (
+                            <option key={reservation.id} value={reservation.id}>
+                              {getGuestName(reservation)} · {formatShortDate(reservation.departure_date)}
+                              {reservation.automatic_checkout_hold ? " · HELD" :
+                                reservation.scheduled_checkout_date === reservation.departure_date ? " · SCHEDULED" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {checkoutStay && (
+                        <>
+                          <div style={{ fontSize: 12, color: "#536E83" }}>
+                            Balance N${balanceForReservation(checkoutStay).toFixed(2)} · {checkoutStay.automatic_checkout_hold
+                              ? "On hold" : checkoutStay.scheduled_checkout_date === checkoutStay.departure_date
+                                ? "Scheduled for departure" : "Not individually scheduled"}
+                            {checkoutStay.scheduled_checkout_date && checkoutStay.scheduled_checkout_date !== checkoutStay.departure_date
+                              ? " · Departure changed; previous schedule invalid" : ""}
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            <button type="button" style={smallHeaderButton} disabled={Boolean(updatingId) ||
+                              (!checkoutStay.automatic_checkout_hold && checkoutStay.scheduled_checkout_date === checkoutStay.departure_date)}
+                              onClick={() => changeScheduledCheckout("schedule")}>Schedule checkout</button>
+                            {checkoutStay.scheduled_checkout_date && (
+                              <button type="button" style={smallHeaderButton} disabled={Boolean(updatingId)}
+                                onClick={() => changeScheduledCheckout("cancel")}>Remove schedule</button>
+                            )}
+                            <button type="button" style={smallHeaderButton} disabled={Boolean(updatingId)}
+                              onClick={() => changeScheduledCheckout(checkoutStay.automatic_checkout_hold ? "resume" : "hold")}>
+                              {checkoutStay.automatic_checkout_hold ? "Remove hold" : "Hold checkout"}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </Panel>
+            )}
             <Panel
               title="Departures Today"
               count={
