@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import {
   useEffect,
@@ -11,6 +11,7 @@ import { supabase } from "@/src/lib/supabase";
 import { ALL_PROPERTIES_ID, getWorkspaceProperty, scopeProperties } from "@/src/lib/propertyAccess";
 import { useConfirmWorkspaceProperty } from "@/src/components/PropertySwitchDialog";
 import { openHtmlDocumentPreview } from "@/src/lib/printPreview";
+import { getQuotationRooms, hasDuplicateRooms, quotationTotals, type QuoteRoomLine } from "@/src/lib/quotationRooms";
 
 type Property = {
   id: string;
@@ -94,6 +95,7 @@ type Quotation = {
   status: string;
   notes: string | null;
   created_at: string;
+  room_lines?: QuoteRoomLine[] | null;
 };
 
 type Staff = {
@@ -123,14 +125,10 @@ export default function QuotationsPage() {
   const [propertyId, setPropertyId] = useState("");
   const [guestId, setGuestId] = useState("");
   const [companyId, setCompanyId] = useState("");
-  const [roomTypeId, setRoomTypeId] = useState("");
-  const [roomId, setRoomId] = useState("");
+  const [roomLines, setRoomLines] = useState<QuoteRoomLine[]>([]);
+  const [roomDataPropertyId, setRoomDataPropertyId] = useState("");
   const [arrivalDate, setArrivalDate] = useState(today());
   const [departureDate, setDepartureDate] = useState(addDays(today(), 1));
-  const [withBreakfast, setWithBreakfast] = useState(false);
-  const [adults, setAdults] = useState(1);
-  const [children, setChildren] = useState(0);
-  const [nightlyRate, setNightlyRate] = useState(0);
   const [discountAmount, setDiscountAmount] = useState(0);
   const [validUntil, setValidUntil] = useState(addDays(today(), 7));
   const [notes, setNotes] = useState("");
@@ -145,25 +143,12 @@ export default function QuotationsPage() {
   const [error, setError] = useState("");
 
   const selectedProperty = properties.find((x) => x.id === propertyId);
-  const selectedGuest = guests.find((x) => x.id === guestId);
-  const selectedCompany = companies.find((x) => x.id === companyId);
-  const selectedRoomType = roomTypes.find((x) => x.id === roomTypeId);
-  const selectedRoom = rooms.find((x) => x.id === roomId);
-
-  const nights = Math.max(
-    1,
-    differenceInDays(arrivalDate, departureDate)
-  );
-
-  const grossBeforeDiscount = nightlyRate * nights;
-  const subtotal = Math.max(0, grossBeforeDiscount - discountAmount);
+  const nights = Math.max(1, differenceInDays(arrivalDate, departureDate));
   const vatRate = Number(selectedProperty?.vat_rate ?? 15);
-
-  // Rates in Netpos Hospitality are treated as VAT inclusive.
-  const vatAmount =
-    vatRate > 0
-      ? subtotal - subtotal / (1 + vatRate / 100)
-      : 0;
+  const totals = quotationTotals(roomLines, nights, discountAmount, vatRate);
+  const grossBeforeDiscount = totals.gross;
+  const subtotal = totals.total;
+  const vatAmount = totals.vat;
 
   const filteredQuotes = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -180,13 +165,17 @@ export default function QuotationsPage() {
 
       const guest = guests.find((g) => g.id === quote.guest_id);
       const company = companies.find((c) => c.id === quote.company_id);
-      const roomType = roomTypes.find((r) => r.id === quote.room_type_id);
+      const quotedRooms = getQuotationRooms(quote);
+      const roomNames = quotedRooms.map((line) => [
+        line.room_type_name ?? roomTypes.find((r) => r.id === line.room_type_id)?.name,
+        line.room_label ?? rooms.find((r) => r.id === line.room_id)?.room_number,
+      ].join(" ")).join(" ");
 
       const haystack = [
         quote.quotation_number,
         guest ? `${guest.first_name} ${guest.last_name}` : "",
         company?.name ?? "",
-        roomType?.name ?? "",
+        roomNames,
         quote.status,
       ]
         .join(" ")
@@ -199,6 +188,7 @@ export default function QuotationsPage() {
     guests,
     companies,
     roomTypes,
+    rooms,
     search,
     statusFilter,
   ]);
@@ -228,23 +218,6 @@ export default function QuotationsPage() {
     loadPropertyData(propertyId);
     loadQuotes(propertyId);
   }, [propertyId]);
-
-  useEffect(() => {
-    if (!roomTypeId) {
-      setRoomId("");
-      return;
-    }
-
-    if (editingQuoteId) return;
-
-    const firstMatchingRoom = rooms.find(
-      (x) =>
-        x.room_type_id === roomTypeId &&
-        x.operational_status === "active"
-    );
-
-    setRoomId(firstMatchingRoom?.id ?? "");
-  }, [editingQuoteId, roomTypeId, rooms]);
 
   async function loadBaseData() {
     setLoading(true);
@@ -323,6 +296,7 @@ export default function QuotationsPage() {
   }
 
   async function loadPropertyData(id: string) {
+    setRoomDataPropertyId("");
     const [typeResult, roomResult, rateResult] = await Promise.all([
       supabase
         .from("room_types")
@@ -373,15 +347,7 @@ export default function QuotationsPage() {
 
     setRoomTypes(typeRows);
     setRooms(roomRows);
-
-    const firstType = typeRows.find((type) => type.is_active);
-    if (firstType) {
-      setRoomTypeId(firstType.id);
-      setNightlyRate(Number(firstType.base_rate ?? 0));
-    } else {
-      setRoomTypeId("");
-      setNightlyRate(0);
-    }
+    setRoomDataPropertyId(id);
   }
 
   async function loadQuotes(id: string) {
@@ -410,7 +376,8 @@ export default function QuotationsPage() {
         valid_until,
         status,
         notes,
-        created_at
+        created_at,
+        room_lines
       `)
       .eq("property_id", id)
       .order("created_at", { ascending: false });
@@ -443,6 +410,60 @@ export default function QuotationsPage() {
       + (hasMealOptions ? 0 : childCount) * Number(rate.extra_child_rate ?? 0);
   }
 
+  function makeRoomLine(existing: QuoteRoomLine[]): QuoteRoomLine {
+    const type = roomTypes.find((row) => row.is_active);
+    const room = rooms.find((row) => row.room_type_id === type?.id &&
+      !existing.some((line) => line.room_id === row.id));
+    return {
+      room_type_id: type?.id ?? "",
+      room_id: room?.id ?? null,
+      rate_plan_id: type ? chooseRate(type.id, false)?.rate_plan_id ?? null : null,
+      adults: 1,
+      children: 0,
+      nightly_rate: type ? suggestedRate(type.id, 1, 0) : 0,
+      meal_label: "Room Only",
+    };
+  }
+
+  function isBreakfast(line: QuoteRoomLine) {
+    return Boolean(line.rate_plan_id &&
+      chooseRate(line.room_type_id, true)?.rate_plan_id === line.rate_plan_id);
+  }
+
+  function updateRoomLine(index: number, patch: Partial<QuoteRoomLine>) {
+    setRoomLines((current) => current.map((line, i) => i === index ? { ...line, ...patch } : line));
+  }
+
+  function changeRoomType(index: number, typeId: string) {
+    const line = roomLines[index];
+    const available = rooms.find((room) => room.room_type_id === typeId &&
+      !roomLines.some((other, i) => i !== index && other.room_id === room.id));
+    updateRoomLine(index, {
+      room_type_id: typeId, room_id: available?.id ?? null,
+      rate_plan_id: chooseRate(typeId, false)?.rate_plan_id ?? null,
+      nightly_rate: suggestedRate(typeId, line.adults, line.children),
+      meal_label: "Room Only", room_type_name: undefined, room_label: undefined,
+    });
+  }
+
+  function changeOccupancy(index: number, adultCount: number, childCount: number) {
+    const line = roomLines[index];
+    const patch: Partial<QuoteRoomLine> = { adults: adultCount, children: childCount };
+    if (standardRates.some((rate) => rate.room_type_id === line.room_type_id)) {
+      patch.nightly_rate = suggestedRate(line.room_type_id, adultCount, childCount, isBreakfast(line));
+    }
+    updateRoomLine(index, patch);
+  }
+
+  function changeMeal(index: number, breakfast: boolean) {
+    const line = roomLines[index];
+    updateRoomLine(index, {
+      rate_plan_id: chooseRate(line.room_type_id, breakfast)?.rate_plan_id ?? null,
+      nightly_rate: suggestedRate(line.room_type_id, line.adults, line.children, breakfast),
+      meal_label: breakfast ? "With Breakfast" : "Room Only",
+    });
+  }
+
   function openNewQuote() {
     setMessage("");
     setError("");
@@ -450,20 +471,11 @@ export default function QuotationsPage() {
     setCompanyId("");
     setArrivalDate(today());
     setDepartureDate(addDays(today(), 1));
-    setWithBreakfast(false);
-    setAdults(1);
-    setChildren(0);
+    setRoomLines([makeRoomLine([])]);
     setDiscountAmount(0);
     setValidUntil(addDays(today(), 7));
     setNotes("");
     setEditingQuoteId(null);
-
-    const firstType = roomTypes.find((type) => type.is_active);
-    if (firstType) {
-      setRoomTypeId(firstType.id);
-      setNightlyRate(suggestedRate(firstType.id, 1, 0));
-    }
-
     setShowForm(true);
   }
 
@@ -473,14 +485,9 @@ export default function QuotationsPage() {
     setEditingQuoteId(quote.id);
     setGuestId(quote.guest_id);
     setCompanyId(quote.company_id ?? "");
-    setRoomTypeId(quote.room_type_id);
-    setRoomId(quote.room_id ?? "");
+    setRoomLines(getQuotationRooms(quote));
     setArrivalDate(quote.arrival_date);
     setDepartureDate(quote.departure_date);
-    setWithBreakfast(standardRates.some((rate) => rate.rate_plan_id === quote.rate_plan_id && rate.rate_plans.code === "WITH_BREAKFAST"));
-    setAdults(quote.adults);
-    setChildren(quote.children);
-    setNightlyRate(Number(quote.nightly_rate));
     setDiscountAmount(Number(quote.discount_amount));
     setValidUntil(quote.valid_until);
     setNotes(quote.notes ?? "");
@@ -491,13 +498,8 @@ export default function QuotationsPage() {
     setError("");
     setMessage("");
 
-    if (!propertyId) {
-      setError("Select a property.");
-      return;
-    }
-
-    if (chooseRate(roomTypeId, true) && adults + children > 2) {
-      setError("This room rate supports up to two guests.");
+    if (!propertyId || roomDataPropertyId !== propertyId) {
+      setError("Wait for the selected property room data to load.");
       return;
     }
 
@@ -505,26 +507,51 @@ export default function QuotationsPage() {
       setError("Select a guest / customer.");
       return;
     }
-
-    if (!roomTypeId) {
-      setError("Select a room type.");
-      return;
-    }
-
-    if (!arrivalDate || !departureDate) {
-      setError("Arrival and departure dates are required.");
-      return;
-    }
-
-    if (departureDate <= arrivalDate) {
+    if (!arrivalDate || !departureDate || departureDate <= arrivalDate) {
       setError("Departure must be after arrival.");
       return;
     }
-
-    if (nightlyRate <= 0) {
-      setError("Nightly rate must be greater than zero.");
+    if (!roomLines.length) {
+      setError("Add at least one room.");
       return;
     }
+    if (hasDuplicateRooms(roomLines)) {
+      setError("A physical room can only appear once on a quotation.");
+      return;
+    }
+    for (const [index, line] of roomLines.entries()) {
+      const type = roomTypes.find((row) => row.id === line.room_type_id);
+      if (!type || (!type.is_active && !editingQuoteId)) {
+        setError("Room " + (index + 1) + ": select a valid room type.");
+        return;
+      }
+      if (line.room_id && !rooms.some((room) => room.id === line.room_id && room.room_type_id === line.room_type_id)) {
+        setError("Room " + (index + 1) + ": select a physical room of the chosen type, or allocate later.");
+        return;
+      }
+      if (!Number.isInteger(line.adults) || line.adults < 1 ||
+          !Number.isInteger(line.children) || line.children < 0 ||
+          !Number.isFinite(line.nightly_rate) || line.nightly_rate <= 0) {
+        setError("Room " + (index + 1) + ": enter valid guest counts and a nightly rate above zero.");
+        return;
+      }
+      if (chooseRate(line.room_type_id, true) && line.adults + line.children > 2) {
+        setError("Room " + (index + 1) + ": this room rate supports up to two guests.");
+        return;
+      }
+    }
+    if (!Number.isFinite(discountAmount) || discountAmount < 0 || discountAmount > grossBeforeDiscount) {
+      setError("Discount must be between zero and the combined accommodation amount.");
+      return;
+    }
+    const storedLines = roomLines.map((line) => ({
+      ...line,
+      nightly_rate: Math.round(line.nightly_rate * 100) / 100,
+      room_type_name: roomTypes.find((type) => type.id === line.room_type_id)?.name ?? line.room_type_name ?? "Room",
+      room_label: rooms.find((room) => room.id === line.room_id)?.room_number,
+      meal_label: line.meal_label ?? (isBreakfast(line) ? "With Breakfast" : "Room Only"),
+    }));
+    const firstRoom = storedLines[0];
 
     // Open immediately from the click event so browsers do not block the
     // quotation preview while the database request is in progress.
@@ -547,15 +574,16 @@ export default function QuotationsPage() {
         property_id: propertyId,
         guest_id: guestId,
         company_id: companyId || null,
-        room_type_id: roomTypeId,
-        room_id: roomId || null,
-        rate_plan_id: chooseRate(roomTypeId, withBreakfast)?.rate_plan_id ?? null,
+        room_type_id: firstRoom.room_type_id,
+        room_id: storedLines.length === 1 ? firstRoom.room_id : null,
+        rate_plan_id: storedLines.length === 1 ? firstRoom.rate_plan_id : null,
+        room_lines: storedLines,
         arrival_date: arrivalDate,
         departure_date: departureDate,
-        adults,
-        children,
-        nightly_rate: nightlyRate,
-        discount_amount: discountAmount,
+        adults: totals.adults,
+        children: totals.children,
+        nightly_rate: totals.nightlyRate,
+        discount_amount: totals.discount,
         vat_rate: vatRate,
         subtotal,
         vat_amount: vatAmount,
@@ -569,6 +597,8 @@ export default function QuotationsPage() {
           .from("quotations")
           .update(quotePayload)
           .eq("id", editingQuoteId)
+          .eq("property_id", propertyId)
+          .neq("status", "converted")
       : supabase
           .from("quotations")
           .insert({ ...quotePayload, status: "draft" });
@@ -597,7 +627,8 @@ export default function QuotationsPage() {
         valid_until,
         status,
         notes,
-        created_at
+        created_at,
+        room_lines
       `)
       .single();
 
@@ -647,6 +678,10 @@ export default function QuotationsPage() {
   }
 
   function startReservation(quote: Quotation) {
+    if (getQuotationRooms(quote).length > 1) {
+      setError("This quotation has multiple rooms. Create individual reservations for the listed rooms; group conversion is not yet supported.");
+      return;
+    }
     const params = new URLSearchParams();
 
     params.set("quoteId", quote.id);
@@ -688,13 +723,7 @@ export default function QuotationsPage() {
       (x) => x.id === quote.company_id
     );
 
-    const roomType = roomTypes.find(
-      (x) => x.id === quote.room_type_id
-    );
-
-    const room = rooms.find(
-      (x) => x.id === quote.room_id
-    );
+    const quotedRooms = getQuotationRooms(quote);
 
     const quoteNights = Math.max(
       1,
@@ -835,29 +864,21 @@ export default function QuotationsPage() {
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td>
-                ${escapeHtml(roomType?.name ?? "Accommodation")}
-                ${
-                  room
-                    ? ` - Room ${escapeHtml(room.room_number)}`
-                    : ""
-                }
-                <br/>
-                <span class="muted">
-                  ${quote.adults} Adult(s), ${quote.children} Child(ren)
-                  ${quote.rate_plans?.name ? ` · ${escapeHtml(quote.rate_plans.name)}` : ""}
-                </span>
-              </td>
-              <td>
-                ${formatDate(quote.arrival_date)}
-                to
-                ${formatDate(quote.departure_date)}
-              </td>
-              <td>${quoteNights}</td>
-              <td class="right">${money(quote.nightly_rate)}</td>
-              <td class="right">${money(quote.nightly_rate * quoteNights)}</td>
-            </tr>
+            ${quotedRooms.map((line) => {
+              const type = roomTypes.find((row) => row.id === line.room_type_id);
+              const room = rooms.find((row) => row.id === line.room_id);
+              return `<tr>
+                <td>${escapeHtml(line.room_type_name ?? type?.name ?? "Accommodation")}
+                  ${line.room_id ? " - Room " + escapeHtml(line.room_label ?? room?.room_number ?? "Allocated") : ""}
+                  <br/><span class="muted">${line.adults} Adult(s), ${line.children} Child(ren)
+                    ${line.meal_label ? " · " + escapeHtml(line.meal_label) : ""}</span>
+                </td>
+                <td>${formatDate(quote.arrival_date)} to ${formatDate(quote.departure_date)}</td>
+                <td>${quoteNights}</td>
+                <td class="right">${money(line.nightly_rate)}</td>
+                <td class="right">${money(line.nightly_rate * quoteNights)}</td>
+              </tr>`;
+            }).join("")}
           </tbody>
         </table>
 
@@ -996,7 +1017,7 @@ export default function QuotationsPage() {
           <button
             type="button"
             onClick={openNewQuote}
-            disabled={!propertyId}
+            disabled={!propertyId || roomDataPropertyId !== propertyId}
             style={newButton}
           >
             + New Quotation
@@ -1107,13 +1128,13 @@ export default function QuotationsPage() {
                 (c) => c.id === quote.company_id
               );
 
-              const roomType = roomTypes.find(
-                (r) => r.id === quote.room_type_id
-              );
-
-              const room = rooms.find(
-                (r) => r.id === quote.room_id
-              );
+              const quotedRooms = getQuotationRooms(quote);
+              const roomLabels = quotedRooms.map((line) => {
+                const room = rooms.find((r) => r.id === line.room_id);
+                const type = roomTypes.find((r) => r.id === line.room_type_id);
+                return line.room_id ? "Room " + (line.room_label ?? room?.room_number ?? "Allocated")
+                  : (line.room_type_name ?? type?.name ?? "Room") + " (allocate later)";
+              });
 
               return (
                 <div
@@ -1150,12 +1171,8 @@ export default function QuotationsPage() {
                   </div>
 
                   <div>
-                    {roomType?.name ?? "Room"}
-                    <div style={smallMuted}>
-                      {room
-                        ? `Room ${room.room_number}`
-                        : "Room to be allocated"}
-                    </div>
+                    <strong>{quotedRooms.length} room{quotedRooms.length === 1 ? "" : "s"}</strong>
+                    <div style={smallMuted}>{roomLabels.join(", ")}</div>
                   </div>
 
                   <div>
@@ -1171,6 +1188,7 @@ export default function QuotationsPage() {
                       <button
                         type="button"
                         onClick={() => openEditQuote(quote)}
+                        disabled={roomDataPropertyId !== propertyId}
                         style={smallButton}
                       >
                         Edit
@@ -1211,7 +1229,7 @@ export default function QuotationsPage() {
                       </button>
                     )}
 
-                    {quote.status === "accepted" && (
+                    {quote.status === "accepted" && quotedRooms.length === 1 && (
                       <button
                         type="button"
                         onClick={() =>
@@ -1221,6 +1239,11 @@ export default function QuotationsPage() {
                       >
                         Convert to Reservation
                       </button>
+                    )}
+                    {quote.status === "accepted" && quotedRooms.length > 1 && (
+                      <span style={smallMuted} title="Multi-room quotation saved. Reservation conversion requires a group booking workflow.">
+                        Group conversion pending
+                      </span>
                     )}
                   </div>
                 </div>
@@ -1347,121 +1370,63 @@ export default function QuotationsPage() {
                 </Field>
               </div>
 
-              <Field label="Room Type">
-                <select
-                  value={roomTypeId}
-                  onChange={(event) => {
-                    const typeId = event.target.value;
-                    setRoomTypeId(typeId);
-                    setRoomId(rooms.find((room) => room.room_type_id === typeId)?.id ?? "");
-                    setWithBreakfast(false);
-                    setNightlyRate(suggestedRate(typeId, adults, children));
-                  }}
-                  style={input}
-                >
-                  <option value="">
-                    Select room type...
-                  </option>
-                  {roomTypes.filter((type) => type.is_active || (editingQuoteId && type.id === roomTypeId)).map((type) => (
-                    <option
-                      key={type.id}
-                      value={type.id}
-                    >
-                      {type.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-
-              <Field label="Physical Room">
-                <select
-                  value={roomId}
-                  onChange={(event) =>
-                    setRoomId(event.target.value)
-                  }
-                  style={input}
-                >
-                  <option value="">
-                    Allocate later
-                  </option>
-                  {rooms
-                    .filter(
-                      (room) =>
-                        room.room_type_id === roomTypeId
-                    )
-                    .map((room) => (
-                      <option
-                        key={room.id}
-                        value={room.id}
-                      >
-                        Room {room.room_number}
-                        {room.room_name
-                          ? ` - ${room.room_name}`
-                          : ""}
-                      </option>
-                    ))}
-                </select>
-              </Field>
-
-              <Field label="Adults">
-                <input
-                  type="number"
-                  min={1}
-                  value={adults}
-                  onChange={(event) => {
-                    const count = Math.max(1, Number(event.target.value));
-                    setAdults(count);
-                    if (standardRates.some((rate) => rate.room_type_id === roomTypeId)) {
-                      setNightlyRate(suggestedRate(roomTypeId, count, children, withBreakfast));
-                    }
-                  }}
-                  style={input}
-                />
-              </Field>
-
-              <Field label="Children">
-                <input
-                  type="number"
-                  min={0}
-                  value={children}
-                  onChange={(event) => {
-                    const count = Math.max(0, Number(event.target.value));
-                    setChildren(count);
-                    if (standardRates.some((rate) => rate.room_type_id === roomTypeId)) {
-                      setNightlyRate(suggestedRate(roomTypeId, adults, count, withBreakfast));
-                    }
-                  }}
-                  style={input}
-                />
-              </Field>
-
-              {chooseRate(roomTypeId, true) && (
-                <Field label="Meal option">
-                  <select value={withBreakfast ? "breakfast" : "room"} onChange={(event) => {
-                    const breakfast = event.target.value === "breakfast";
-                    setWithBreakfast(breakfast);
-                    setNightlyRate(suggestedRate(roomTypeId, adults, children, breakfast));
-                  }} style={input}>
-                    <option value="room">Room Only</option>
-                    <option value="breakfast">With Breakfast</option>
-                  </select>
-                </Field>
-              )}
-
-              <Field label="Nightly Rate">
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  value={nightlyRate}
-                  onChange={(event) =>
-                    setNightlyRate(
-                      Number(event.target.value)
-                    )
-                  }
-                  style={input}
-                />
-              </Field>
+              <div style={roomSection}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 9 }}>
+                  <strong style={{ color: "#0D3F7A", fontSize: 12 }}>Rooms ({roomLines.length})</strong>
+                  <button type="button" style={saveButton} onClick={() => setRoomLines((current) => [...current, makeRoomLine(current)])}>
+                    + Add Room
+                  </button>
+                </div>
+                <div style={roomList}>
+                  {roomLines.map((line, index) => {
+                    const mealAvailable = Boolean(chooseRate(line.room_type_id, true));
+                    return (
+                      <div key={index} style={roomLineGrid}>
+                        <div style={{ color: "#0D3F7A", fontWeight: 900, fontSize: 10, paddingTop: 22 }}>{index + 1}</div>
+                        <Field label="Room Type">
+                          <select aria-label={"Room " + (index + 1) + " type"} value={line.room_type_id} onChange={(event) => changeRoomType(index, event.target.value)} style={input}>
+                            <option value="">Select type...</option>
+                            {roomTypes.filter((type) => type.is_active || (editingQuoteId && type.id === line.room_type_id)).map((type) =>
+                              <option key={type.id} value={type.id}>{type.name}</option>)}
+                          </select>
+                        </Field>
+                        <Field label="Physical Room">
+                          <select aria-label={"Room " + (index + 1) + " physical room"} value={line.room_id ?? ""} onChange={(event) => updateRoomLine(index, { room_id: event.target.value || null, room_label: undefined })} style={input}>
+                            <option value="">Allocate later</option>
+                            {rooms.filter((room) => room.room_type_id === line.room_type_id &&
+                              !roomLines.some((other, i) => i !== index && other.room_id === room.id)).map((room) =>
+                              <option key={room.id} value={room.id}>Room {room.room_number}{room.room_name ? " - " + room.room_name : ""}</option>)}
+                          </select>
+                        </Field>
+                        <Field label="Adults">
+                          <input aria-label={"Room " + (index + 1) + " adults"} type="number" min={1} step={1} value={line.adults} onChange={(event) => changeOccupancy(index, Math.max(1, Number(event.target.value)), line.children)} style={input}/>
+                        </Field>
+                        <Field label="Children">
+                          <input aria-label={"Room " + (index + 1) + " children"} type="number" min={0} step={1} value={line.children} onChange={(event) => changeOccupancy(index, line.adults, Math.max(0, Number(event.target.value)))} style={input}/>
+                        </Field>
+                        <Field label="Meal option">
+                          <select aria-label={"Room " + (index + 1) + " meal option"} value={isBreakfast(line) ? "breakfast" : "room"} onChange={(event) => changeMeal(index, event.target.value === "breakfast")} style={input} disabled={!mealAvailable}>
+                            <option value="room">Room Only</option>
+                            {mealAvailable && <option value="breakfast">With Breakfast</option>}
+                          </select>
+                        </Field>
+                        <Field label="Nightly Rate">
+                          <input aria-label={"Room " + (index + 1) + " nightly rate"} type="number" min={0} step="0.01" value={line.nightly_rate} onChange={(event) => updateRoomLine(index, { nightly_rate: Number(event.target.value) })} style={input}/>
+                        </Field>
+                        <Field label="Stay Total">
+                          <div style={{ fontSize: 10, fontWeight: 800, color: "#0D3F7A", padding: "10px 2px", whiteSpace: "nowrap" }}>
+                            {money(Math.round(line.nightly_rate * 100) / 100 * nights)}
+                          </div>
+                        </Field>
+                        <button type="button" aria-label={"Remove room " + (index + 1)} disabled={roomLines.length === 1} onClick={() => setRoomLines((current) => current.filter((_, i) => i !== index))} style={{ ...cancelButton, alignSelf: "end", opacity: roomLines.length === 1 ? .35 : 1, padding: "9px 8px" }}>×</button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div style={{ ...smallMuted, marginTop: 6 }}>
+                  All rooms share the arrival and departure dates. Physical rooms may be allocated later.
+                </div>
+              </div>
 
               <Field label="Discount">
                 <input
@@ -1495,7 +1460,7 @@ export default function QuotationsPage() {
               <div style={totalBox}>
                 <div style={totalLine}>
                   <span>
-                    {nights} night{nights === 1 ? "" : "s"}
+                     {roomLines.length} room{roomLines.length === 1 ? "" : "s"} × {nights} night{nights === 1 ? "" : "s"}
                   </span>
                   <strong>
                     {money(grossBeforeDiscount)}
@@ -1985,15 +1950,18 @@ const overlay: CSSProperties = {
 };
 
 const modal: CSSProperties = {
-  width: "min(900px,95vw)",
+  width: "min(1200px,96vw)",
   maxHeight: "92vh",
-  overflowY: "auto",
+  display: "flex",
+  flexDirection: "column",
+  overflow: "hidden",
   background: "#fff",
   borderRadius: 12,
   boxShadow: "0 24px 70px rgba(0,0,0,.22)",
 };
 
 const modalHeader: CSSProperties = {
+  flexShrink: 0,
   padding: "16px 18px",
   display: "flex",
   justifyContent: "space-between",
@@ -2016,10 +1984,39 @@ const closeButton: CSSProperties = {
 };
 
 const formGrid: CSSProperties = {
+  minHeight: 0,
+  overflowY: "auto",
   display: "grid",
   gridTemplateColumns: "1fr 1fr 1fr",
   gap: 12,
   padding: 18,
+};
+
+const roomSection: CSSProperties = {
+  gridColumn: "1 / -1",
+  padding: 10,
+  border: "1px solid #D7E4EF",
+  borderRadius: 8,
+  background: "#F8FAFC",
+  minWidth: 0,
+};
+
+const roomList: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 6,
+  maxHeight: "min(32vh, 300px)",
+  overflow: "auto",
+};
+
+const roomLineGrid: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "22px minmax(100px,1.1fr) minmax(135px,1.35fr) 58px 65px minmax(102px,1fr) minmax(90px,.8fr) minmax(88px,.7fr) 27px",
+  gap: 8,
+  minWidth: 790,
+  alignItems: "end",
+  padding: "7px 4px",
+  borderBottom: "1px solid #DCE5ED",
 };
 
 const dateRangeField: CSSProperties = {
@@ -2104,6 +2101,7 @@ const notesField: CSSProperties = {
 };
 
 const modalFooter: CSSProperties = {
+  flexShrink: 0,
   padding: "13px 18px",
   borderTop: "1px solid #DCE5ED",
   display: "flex",
