@@ -11,6 +11,7 @@ import {
   useRouter,
 } from "next/navigation";
 import { supabase } from "@/src/lib/supabase";
+import { getQuotationRooms, type QuoteRoomLine } from "@/src/lib/quotationRooms";
 
 type Quotation = {
   id: string;
@@ -35,6 +36,7 @@ type Quotation = {
   status: string;
   notes: string | null;
   converted_reservation_id: string | null;
+  room_lines?: QuoteRoomLine[] | null;
 };
 
 type Property = {
@@ -174,7 +176,8 @@ export default function ConvertQuotationPage() {
           valid_until,
           status,
           notes,
-          converted_reservation_id
+          converted_reservation_id,
+          room_lines
         `)
         .eq("id", quotationId)
         .maybeSingle();
@@ -204,6 +207,11 @@ export default function ConvertQuotationPage() {
           `/reservations/${loadedQuote.converted_reservation_id}`
         );
         return;
+      }
+
+      if (getQuotationRooms(loadedQuote).length > 1) {
+        setQuotation(null);
+        throw new Error("This quotation contains multiple rooms. Group reservation conversion is not yet supported. Return to Quotations and print the full quote, then create reservations for the individual rooms.");
       }
 
       if (
@@ -473,6 +481,11 @@ export default function ConvertQuotationPage() {
 
     setErrorMessage("");
     setMessage("");
+
+    if (getQuotationRooms(quotation).length > 1) {
+      setErrorMessage("Group quotations cannot be converted into a single-room reservation.");
+      return;
+    }
 
     if (
       quotation.status !== "accepted"
